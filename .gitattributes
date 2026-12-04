@@ -1,0 +1,2 @@
+# Preserve the byte-verified original library license assembly.
+studio/package-notices/THIRD-PARTY-NOTICES.txt -text

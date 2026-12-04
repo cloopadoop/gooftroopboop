@@ -1,6 +1,6 @@
 [package]
 name = "goof-troop-boop"
-version = "0.1.1"
+version = "0.1.2-beta.1"
 description = "Goof Troop Boop - Capcom SNES music editor"
 edition = "2021"
 

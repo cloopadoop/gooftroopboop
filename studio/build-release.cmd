@@ -10,14 +10,16 @@ set "LOG=%~dp0build-release.log"
 set "CARGO=cargo"
 where cargo >nul 2>&1 || set "CARGO=%USERPROFILE%\.cargo\bin\cargo.exe"
 set "RUSTFLAGS=%RUSTFLAGS% --remap-path-prefix=%USERPROFILE%=~"
-echo [build-release] RUSTFLAGS=%RUSTFLAGS% > "%LOG%"
+echo [build-release] source-path remapping enabled > "%LOG%"
 call npm run build >> "%LOG%" 2>&1
 if errorlevel 1 (
   echo [build-release] frontend build FAILED - see build-release.log
   exit /b 1
 )
 pushd src-tauri
-"%CARGO%" build --release >> "%LOG%" 2>&1
+rem A Cargo release profile alone is not Tauri production mode. Without this
+rem feature generate_context embeds the development configuration directory.
+"%CARGO%" build --release --features tauri/custom-protocol >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" (

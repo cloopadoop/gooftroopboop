@@ -4,8 +4,9 @@
 Every test here encodes a bug or invariant discovered during real editing
 sessions (see git history around 2026-07-09/10). The engine is exercised
 headlessly over its JSON-lines stdin/stdout protocol; audio assertions use
-the fact that the bundled snes_spc renderer is deterministic, so
-byte-identical WAVs mean provably-equivalent song bytes.
+the fact that the bundled snes_spc renderer is deterministic. Byte-identical
+WAVs establish equal rendered output for the tested capture, not identical song
+bytes or equivalence beyond that capture; byte/state assertions are separate.
 
 Run via run-tests.cmd (or: python tests/regression.py). Exit code 0 = all
 green. A log with per-test detail is written to tests/regression.log.
@@ -90,6 +91,33 @@ def read_wav_mono(path):
 def wav_bytes(path):
     with open(path, "rb") as f:
         return f.read()
+
+
+def bounded_control_audio(reference, edited):
+    """Tight raw-PCM gate for extra controls, without alignment or gain fitting.
+
+    Equivalent control sequences can move DSP writes across a sample boundary.
+    Keep exact audio gates for unchanged sequences; this gate is only for a new
+    note encoded across an original setting. Require real signal on both sides.
+    """
+    with wave.open(reference, "rb") as a, wave.open(edited, "rb") as b:
+        if a.getparams() != b.getparams() or a.getsampwidth() != 2 or a.getnchannels() != 2:
+            return False
+        x = struct.unpack("<" + "h" * (a.getnframes() * 2), a.readframes(a.getnframes()))
+        y = struct.unpack("<" + "h" * (b.getnframes() * 2), b.readframes(b.getnframes()))
+    if max(abs(p - q) for p, q in zip(x, y)) > 128:
+        return False
+    for channel in range(2):
+        p, q = x[channel::2], y[channel::2]
+        xx, yy = sum(v * v for v in p), sum(v * v for v in q)
+        if max(map(abs, p)) < 32 or xx == 0 or yy == 0:
+            return False
+        # Uncentered normalized correlation also penalizes added DC energy.
+        correlation = sum(v * w for v, w in zip(p, q)) / math.sqrt(xx * yy)
+        gain = 10 * math.log10(yy / xx)
+        if correlation < .99999 or abs(gain) > .001:
+            return False
+    return True
 
 
 def render_song(path, seconds=3, mute=None, pre=None):
@@ -371,6 +399,47 @@ def test_encoding_timing_loop_roundtrip():
                 return f"loop reentry skipped timing prefix ({length})"
 
 
+def test_driver_previous_slur_grouping():
+    """Display ties only when the preceding event actually sustains into them."""
+    prefix = (".base $0D20\ndw end,end,end,end,end,end,end,melody\n"
+              "melody: db $08,5,$09,5,$05,$02,$00,$06,0,$07,$7F,$19,$7F,$18,$C0,")
+    reference = os.path.join(TMP, "previous-slur-reference.wav")
+    wrong = os.path.join(TMP, "previous-slur-wrong-pitch.wav")
+    for path, key in ((reference, "$62"), (wrong, "$63")):
+        rs = _run_timing([{"cmd": "new"},
+                          {"cmd": "importAsm", "asm": prefix + key + ",$C0,$17\nend: db $17\n"},
+                          {"cmd": "render", "seconds": 3, "path": path}])
+        if not all(r.get("ok") for r in rs):
+            return "previous-slur reference setup failed"
+    if wav_bytes(reference) == wav_bytes(wrong):
+        return "previous-slur audio missed wrong-pitch positive control"
+    with wave.open(reference, "rb") as audio:
+        pcm = audio.readframes(audio.getnframes())
+    if max(abs(value[0]) for value in struct.iter_unpack("<h", pcm)) < 32:
+        return "previous-slur reference is silent"
+    for name, body, expected, equal in (
+            ("previous", "$01,$22,$01,$02,$42", [(0, 61, 12, 12)], True),
+            ("octave", "$01,$22,$01,$09,4,$02,$4E", [(0, 61, 12, 12)], True),
+            ("triplet", "$01,$22,$00,$22,$42,$00,$01,$22", [(0, 61, 12, 12)], True),
+            ("current", "$22,$01,$02,$42,$01", [(0, 61, 3, 3), (3, 61, 9, 9)], False)):
+        path = os.path.join(TMP, f"previous-slur-{name}.wav")
+        session = os.path.join(TMP, f"previous-slur-{name}.gtb")
+        rs = _run_timing([{"cmd": "new"},
+                          {"cmd": "importAsm", "asm": prefix + body + ",$C0,$17\nend: db $17\n"},
+                          {"cmd": "saveSession", "path": session},
+                          {"cmd": "openSession", "path": session},
+                          {"cmd": "render", "seconds": 3, "path": path}])
+        if not all(r.get("ok") for r in rs):
+            return f"previous-slur fixture failed: {name}"
+        for reply in (rs[1], rs[3]):
+            actual = [(n["tick"], n["pitch"], n["len"], n["dur"])
+                      for n in reply["state"]["tracks"][0]["notes"] if not n["rest"]]
+            if actual != expected:
+                return f"displayed slur grouping disagrees with driver: {name}"
+        if (wav_bytes(path) == wav_bytes(reference)) != equal:
+            return f"driver slur playback disagrees with expected sustain: {name}"
+
+
 def test_encoding_timing_merged_ties():
     """Every segment of a tied span edits together, without audible leftovers."""
     with tempfile.TemporaryDirectory(prefix="gtb-timing-tie-") as tmp:
@@ -378,7 +447,7 @@ def test_encoding_timing_merged_ties():
         with open(source, "w", encoding="utf-8") as f:
             f.write(".base $0D20\ndb $00\ndw end,end,end,end,end,end,end,melody\n"
                     "melody: db $07,$C0,$06,$C0,$08,$08,$09,$05,"
-                    "$81,$01,$81,$01,$E0,$83,$17\nend: db $17\n")
+                    "$01,$81,$01,$81,$E0,$83,$17\nend: db $17\n")
         setup = [{"cmd": "new"}, {"cmd": "importAsm", "path": source}]
         baseline = _run_timing(setup)
         if not all(r.get("ok") for r in baseline):
@@ -436,7 +505,7 @@ def test_tied_move_contexts():
     """Relocation preserves segment articulation across inherited voice states."""
     for rate, triplet, octave in ((64, False, 5), (255, True, 4), (0, True, 5)):
         source = (".base $0D20\ndb 0\ndw end,end,end,end,end,end,end,melody\n"
-                  "melody: db $07,$C0,$06,$C0,$08,8,$09,5,$81,$01,$81,$01,"
+                  "melody: db $07,$C0,$06,$C0,$08,8,$09,5,$01,$81,$01,$81,"
                   f"$06,{rate},$08,5,$09,{octave}," + ("$00," if triplet else "") +
                   "$E0,$83,$17\nend: db $17\n")
         setup = [{"cmd": "new"}, {"cmd": "importAsm", "asm": source}]
@@ -461,6 +530,464 @@ def test_tied_move_contexts():
             expected = sorted([(tick, 60, note["len"], note["dur"], note["program"]), signature(anchor)])
             if sorted(map(signature, result)) != expected:
                 return f"tied context move changed articulation or following voice state: {list(map(signature, result))}"
+
+
+def test_timing_control_rest_spans():
+    """Rebuild timing-only silence without changing downstream voice/timing state."""
+    # Native Goof Troop playback uses a16-byte, non-priority song header.
+    prefix = (".base $0D20\ndw end,end,end,end,end,end,end,melody\n"
+              "melody: db $08,5,$09,5,$05,$02,$00,$06,$C0,$07,$7F,$19,$7F,$18,$C0,")
+    for name, body, length in (
+            ("triplet-return", "$20,$00,$20,$40,$00,$20", 12),
+            ("triplet-outgoing", "$20,$00,$20,$40", 9),
+            ("triplet-incoming", "$00,$20,$00,$20,$20", 8),
+            ("dotted", "$20,$02,$40", 12)):
+        source = prefix + body + ",$69,$17\nend: db $17\n"
+        rs = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": source},
+                          {"cmd": "exportAsm"},
+                          {"cmd": "insertNote", "track": 0, "tick": 0, "pitch": 61, "len": length},
+                          {"cmd": "exportAsm"}, {"cmd": "undo"}, {"cmd": "exportAsm"},
+                          {"cmd": "redo"}, {"cmd": "exportAsm"}])
+        if not all(r.get("ok") for r in rs):
+            return f"timing-control rest insertion failed: {name}"
+        before, after = rs[1]["state"]["tracks"], rs[3]["state"]["tracks"]
+        signature = lambda n: (n["tick"], n["pitch"], n["len"], n["dur"], n["program"])
+        original = [signature(n) for n in before[0]["notes"] if not n["rest"]]
+        following = [signature(n) for n in after[0]["notes"] if not n["rest"] and n["tick"] >= length]
+        inserted = [n for n in after[0]["notes"] if not n["rest"] and n["tick"] == 0]
+        if original != following or len(inserted) != 1 or inserted[0]["len"] != length:
+            return f"timing-control insertion altered note shape or downstream state: {name}"
+        if inserted[0]["pitch"] != 61 or inserted[0]["program"] != 5:
+            return f"timing-control insertion altered requested pitch/instrument: {name}"
+        if before[1:] != after[1:]:
+            return f"timing-control insertion changed another track: {name}"
+        if rs[2]["asm"] != rs[6]["asm"] or rs[4]["asm"] != rs[8]["asm"]:
+            return f"timing-control insertion history is not byte-exact: {name}"
+        canonical = {"triplet-return": "$62", "triplet-outgoing": "$02,$42,$00",
+                     "triplet-incoming": "$00,$62,$00", "dotted": "$62"}[name]
+        paths = [os.path.join(TMP, f"rest-control-{name}-{variant}.wav")
+                 for variant in ("edited", "reference", "wrong-pitch")]
+        edited = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": source},
+                              {"cmd": "insertNote", "track": 0, "tick": 0, "pitch": 61, "len": length},
+                              {"cmd": "render", "seconds": 3, "path": paths[0]}])
+        captures = [edited]
+        for variant, note_body in enumerate((canonical, canonical.replace("$62", "$63").replace("$42", "$43")), 1):
+            reference = prefix + note_body + ",$69,$17\nend: db $17\n"
+            captures.append(_run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": reference},
+                                        {"cmd": "render", "seconds": 3, "path": paths[variant]}]))
+        if not all(r.get("ok") for capture in captures for r in capture):
+            return f"timing-control audio capture failed: {name}"
+        if wav_bytes(paths[0]) != wav_bytes(paths[1]):
+            return f"timing-control insertion differs from canonical driver playback: {name}"
+        if wav_bytes(paths[1]) == wav_bytes(paths[2]):
+            return f"timing-control audio comparison missed its wrong-pitch control: {name}"
+        with wave.open(paths[1], "rb") as audio:
+            pcm = audio.readframes(audio.getnframes())
+        if max(abs(value[0]) for value in struct.iter_unpack("<h", pcm)) < 32:
+            return f"timing-control audio reference is silent: {name}"
+    guarded = prefix + "$20,$00\nentry: db $20,$40,$00,$20,$08,5,$69,$17\nend: db $17\n"
+    for name, source in (
+            ("shared-entry", guarded.replace("end,end,end,end,end,end,end,melody",
+                                             "entry,end,end,end,end,end,end,melody")),
+            ("loop-entry", guarded.replace("$69,$17", "$69,$16\ndw entry")),
+            ("volume", guarded.replace("entry: db $20", "db $07,$40\nentry: db $20")),
+            ("duration", prefix + "$20,$06,$80,$02,$40,$69,$17\nend: db $17\n")):
+        rs = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": source},
+                          {"cmd": "exportAsm"},
+                          {"cmd": "insertNote", "track": 0, "tick": 0, "pitch": 61, "len": 12},
+                          {"cmd": "exportAsm"}])
+        if not rs[1].get("ok") or rs[3].get("ok") or rs[2]["asm"] != rs[4]["asm"]:
+            return (f"timing-control protected boundary was changed: {name}; "
+                    f"import={rs[1].get('ok')} accepted={rs[3].get('ok')} "
+                    f"unchanged={rs[2].get('asm') == rs[4].get('asm')}")
+
+
+def test_octave_control_rest_spans():
+    """Continue notes through preserved octave settings without pitch wrapping."""
+    prefix = (".base $0D20\ndw end,end,end,end,end,end,end,melody\n"
+              "melody: db $08,5,$09,5,$05,$02,$00,$06,$C0,$07,$7F,$19,$7F,$18,$C0,")
+    source = prefix + "$20,$09,4,$02,$40,$69,$17\nend: db $17\n"
+    for pitch, canonical in ((59, "$09,4,$6C"), (61, "$62,$09,4")):
+        edited, reference, wrong = [os.path.join(TMP, f"octave-rest-{pitch}-{name}.wav")
+                                    for name in ("edited", "reference", "wrong")]
+        session = os.path.join(TMP, f"octave-rest-{pitch}.gtb")
+        rs = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": source},
+                          {"cmd": "exportAsm"},
+                          {"cmd": "insertNote", "track": 0, "tick": 0, "pitch": pitch, "len": 12},
+                          {"cmd": "exportAsm"}, {"cmd": "render", "seconds": 3, "path": edited},
+                          {"cmd": "saveSession", "path": session}, {"cmd": "undo"}, {"cmd": "exportAsm"},
+                          {"cmd": "redo"}, {"cmd": "exportAsm"},
+                          {"cmd": "openSession", "path": session}, {"cmd": "exportAsm"}])
+        if not all(r.get("ok") for r in rs):
+            return "octave-boundary insertion/history/reopen failed"
+        signature = lambda n: (n["tick"], n["pitch"], n["len"], n["dur"], n["program"])
+        expected = [(0, pitch, 12, 9, 5), (12, 56, 12, 9, 5)]
+        for state in (rs[3]["state"], rs[11]["state"]):
+            if [signature(n) for n in state["tracks"][0]["notes"] if not n["rest"]] != expected:
+                return "octave-boundary note shape or following voice state changed"
+            original_settings = [{k: v for k, v in s.items() if k != "i"}
+                                 for s in rs[1]["state"]["tracks"][0]["settings"]]
+            settings = [{k: v for k, v in s.items() if k != "i"} for s in state["tracks"][0]["settings"]]
+            if not all(s in settings for s in original_settings):
+                return "original octave setting moved or changed"
+        if rs[2]["asm"] != rs[8]["asm"] or rs[4]["asm"] != rs[10]["asm"] or rs[4]["asm"] != rs[12]["asm"]:
+            return "octave-boundary history/reopen is not byte-exact"
+        for path, body in ((reference, canonical),
+                           (wrong, canonical.replace("$6C", "$6D").replace("$62", "$63"))):
+            capture = _run_timing([{"cmd": "new"},
+                {"cmd": "importAsm", "asm": prefix + body + ",$69,$17\nend: db $17\n"},
+                {"cmd": "render", "seconds": 3, "path": path}])
+            if not all(r.get("ok") for r in capture):
+                return "octave-boundary canonical audio capture failed"
+        if not bounded_control_audio(reference, edited):
+            return "octave-boundary insertion exceeds the raw-PCM control timing error bound"
+        if bounded_control_audio(reference, wrong):
+            return "octave-boundary audio missed wrong-pitch positive control"
+
+
+def test_lfo_control_rest_spans():
+    """Insertion preserves LFO at its original tick through a tied sounding span."""
+    prefix = (".base $0D20\ndw end,end,end,end,end,end,end,melody\n"
+              "melody: db $08,5,$09,5,$05,$02,$00,$06,$C0,$07,$7F,$19,$7F,$18,$C0,")
+    for subtype in range(4):
+        source = prefix + f"$60,$1A,{subtype},8,$60,$69,$17\nend: db $17\n"
+        edited = os.path.join(TMP, f"lfo-rest-{subtype}-edited.wav")
+        reference = os.path.join(TMP, f"lfo-rest-{subtype}-reference.wav")
+        wrong = os.path.join(TMP, f"lfo-rest-{subtype}-wrong.wav")
+        session = os.path.join(TMP, f"lfo-rest-{subtype}.gtb")
+        rs = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": source},
+            {"cmd": "exportAsm"}, {"cmd": "insertNote", "track": 0, "tick": 0, "pitch": 61, "len": 24},
+            {"cmd": "exportAsm"}, {"cmd": "render", "seconds": 3, "path": edited},
+            {"cmd": "saveSession", "path": session}, {"cmd": "undo"}, {"cmd": "exportAsm"},
+            {"cmd": "redo"}, {"cmd": "exportAsm"}, {"cmd": "openSession", "path": session},
+            {"cmd": "exportAsm"}])
+        if not all(r.get("ok") for r in rs):
+            failed = [i for i, reply in enumerate(rs) if not reply.get("ok")]
+            return f"LFO-rest insertion/history/reopen rejected: subtype{subtype},steps{failed}"
+        signature = lambda n: (n["tick"], n["pitch"], n["len"], n["dur"], n["program"])
+        for state in (rs[3]["state"], rs[11]["state"]):
+            notes = [signature(n) for n in state["tracks"][0]["notes"] if not n["rest"]]
+            if notes != [(0, 61, 24, 18, 5), (24, 68, 12, 9, 5)]:
+                return f"LFO-rest note/articulation changed: subtype{subtype}"
+            before = [{k: v for k, v in s.items() if k != "i"}
+                for s in rs[1]["state"]["tracks"][0]["settings"]]
+            after = [{k: v for k, v in s.items() if k != "i"}
+                for s in state["tracks"][0]["settings"]]
+            if not all(s in after for s in before):
+                return "LFO-rest original setting changed"
+        if rs[2]["asm"] != rs[8]["asm"] or rs[4]["asm"] != rs[10]["asm"] or rs[4]["asm"] != rs[12]["asm"]:
+            return "LFO-rest history/reopen bytes changed"
+        # Note keys are one-based: octave 5, key 2 is MIDI 61. The first
+        # twelve ticks are slurred; the last twelve sound for six ticks.
+        # round(12 * rate / 256) == 6 permits rates 118..138. 138 ($8A)
+        # is nearest the original $C0, preserving the encoder's rate choice.
+        for path, pitch in ((reference, "$62"), (wrong, "$63")):
+            canonical = prefix + f"$01,{pitch},$01,$1A,{subtype},8,$06,$8A,{pitch},$06,$C0,$69,$17\nend: db $17\n"
+            capture = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": canonical},
+                {"cmd": "render", "seconds": 3, "path": path}])
+            if not all(r.get("ok") for r in capture):
+                return "LFO-rest canonical capture failed"
+        if not bounded_control_audio(reference, edited) or bounded_control_audio(reference, wrong):
+            return f"LFO-rest audio correspondence/wrong-pitch control failed: subtype{subtype}"
+
+
+def test_lfo_slur_rest_spans():
+    """Erased tied spans retain slur/LFO controls; unrelated controls stay barriers."""
+    prefix = (".base $0D20\ndw end,end,end,end,end,end,end,melody\n"
+              "melody: db $08,5,$09,5,$05,$02,$00,$06,$C0,$07,$7F,$19,$7F,$18,$C0,")
+    source = prefix + "$01,$60,$1A,0,8,$01,$60,$69,$17\nend: db $17\n"
+    edited, reference, wrong = [os.path.join(TMP, "lfo-slur-" + name + ".wav")
+                                for name in ("edited", "reference", "wrong")]
+    session = os.path.join(TMP, "lfo-slur.gtb")
+    rs = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": source}, {"cmd": "exportAsm"},
+        {"cmd": "insertNote", "track": 0, "tick": 0, "pitch": 61, "len": 24}, {"cmd": "exportAsm"},
+        {"cmd": "render", "seconds": 3, "path": edited}, {"cmd": "saveSession", "path": session},
+        {"cmd": "undo"}, {"cmd": "exportAsm"}, {"cmd": "redo"}, {"cmd": "exportAsm"},
+        {"cmd": "openSession", "path": session}, {"cmd": "exportAsm"}])
+    if not all(row.get("ok") for row in rs):
+        return "LFO/slur insertion/history/reopen rejected"
+    for index in (3, 11):
+        notes = [(n["tick"], n["pitch"], n["len"], n["dur"], n["program"])
+                 for n in rs[index]["state"]["tracks"][0]["notes"] if not n["rest"]]
+        if notes != [(0, 61, 24, 24, 5), (24, 68, 12, 9, 5)]:
+            return "LFO/slur articulation or following note changed"
+    if rs[2]["asm"] != rs[8]["asm"] or rs[4]["asm"] != rs[10]["asm"] or rs[4]["asm"] != rs[12]["asm"]:
+        return "LFO/slur history/reopen bytes changed"
+    # Rate $F6 is nearest $C0 that rounds twelve ticks to twelve sounding ticks.
+    for path, pitch in ((reference, "$62"), (wrong, "$63")):
+        canonical = prefix + f"$01,{pitch},$1A,0,8,$01,$06,$F6,{pitch},$06,$C0,$69,$17\nend: db $17\n"
+        capture = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": canonical},
+                              {"cmd": "render", "seconds": 3, "path": path}])
+        if not all(row.get("ok") for row in capture):
+            return "LFO/slur canonical capture failed"
+    if not bounded_control_audio(reference, edited) or bounded_control_audio(reference, wrong):
+        return "LFO/slur audio correspondence/wrong-pitch control failed"
+    for barrier in ("$07,$40", "$06,$80", "$08,6"):
+        guarded = prefix + f"$60,{barrier},$60,$69,$17\nend: db $17\n"
+        replies = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": guarded},
+            {"cmd": "exportAsm"}, {"cmd": "insertNote", "track": 0, "tick": 0, "pitch": 61, "len": 24},
+            {"cmd": "exportAsm"}])
+        if not replies[1].get("ok") or replies[3].get("ok") or replies[2]["asm"] != replies[4]["asm"]:
+            return "LFO/slur unrelated control barrier changed song bytes"
+
+
+def test_tied_move_lfo_boundary():
+    """Relocation retains constituent articulation across a destination LFO."""
+    prefix = (".base $0D20\ndw end,end,end,end,end,end,end,melody\n"
+              "melody: db $08,5,$09,5,$05,$02,$00,$06,$C0,$07,$7F,$19,$7F,$18,$C0,")
+    source = prefix + "$01,$62,$01,$62,$60,$1A,0,8,$60,$69,$17\nend: db $17\n"
+    paths = [os.path.join(TMP, 'tied-lfo-' + name + '.wav') for name in ('edited', 'reference', 'wrong')]
+    session = os.path.join(TMP, 'tied-lfo.gtb')
+    rs = _run_timing([dict(cmd='new'), dict(cmd='importAsm', asm=source), dict(cmd='exportAsm'),
+        dict(cmd='moveNote', track=0, note=0, tick=24, pitch=61), dict(cmd='exportAsm'),
+        dict(cmd='render', seconds=3, path=paths[0]), dict(cmd='saveSession', path=session),
+        dict(cmd='undo'), dict(cmd='exportAsm'), dict(cmd='redo'), dict(cmd='exportAsm'),
+        dict(cmd='openSession', path=session), dict(cmd='exportAsm')])
+    if not all(r.get('ok') for r in rs):
+        return 'Tied LFO-boundary relocation/history/reopen rejected'
+    if rs[2]['asm'] != rs[8]['asm'] or rs[4]['asm'] != rs[10]['asm'] or rs[4]['asm'] != rs[12]['asm']:
+        return 'Tied LFO-boundary history/reopen changed bytes'
+    for index in (3, 11):
+        notes = [(n['tick'], n['pitch'], n['len'], n['dur'], n['program'])
+                 for n in rs[index]['state']['tracks'][0]['notes'] if not n['rest']]
+        if notes != [(24, 61, 24, 21, 5), (48, 68, 12, 9, 5)]:
+            return 'Tied LFO-boundary sounding span or following note changed'
+    for path, key in zip(paths[1:], ('$62', '$63')):
+        canonical = prefix + f'$01,$60,$01,$60,$01,{key},$1A,0,8,$01,{key},$69,$17\nend: db $17\n'
+        captures = _run_timing([dict(cmd='new'), dict(cmd='importAsm', asm=canonical),
+            dict(cmd='render', seconds=3, path=path)])
+        if not all(r.get('ok') for r in captures):
+            return 'Tied LFO-boundary reference capture failed'
+    if not bounded_control_audio(paths[1], paths[0]) or bounded_control_audio(paths[1], paths[2]):
+        return 'Tied LFO-boundary PCM reference/wrong-pitch check failed'
+
+
+def test_tied_move_voice_boundaries():
+    """Copy destination automation at its tick, restoring temporary source voice state."""
+    prefix = (".base $0D20\ndw end,end,end,end,end,end,end,melody\n"
+              "melody: db $08,5,$09,5,$05,$02,$00,$06,$C0,$07,$7F,$19,$7F,$18,$C0,")
+    for name, boundary, override, restore, anchor_dur, anchor_program in (
+        ('duration', '$06,$40', '$06,$C0,', '$06,$40,', 3, 5),
+        ('program', '$08,6', '$08,5,', '$08,6,', 9, 6),
+        ('volume', '$07,$40', '', '', 9, 5),
+        ('pan', '$19,$40', '', '', 9, 5),
+        ('tuning', '$0C,$20', '', '', 9, 5),
+        ('portamento', '$0D,$08', '', '', 9, 5),
+        ('attributes', '$04,$05', '', '', 9, 5)):
+        source = prefix + f'$01,$62,$01,$62,$60,{boundary},$60,$69,$17\nend: db $17\n'
+        paths = [os.path.join(TMP, 'tied-voice-'+name+'-'+p+'.wav') for p in ('edited','reference','wrong')]
+        session = os.path.join(TMP, 'tied-voice-'+name+'.gtb')
+        rs = _run_timing([dict(cmd='new'), dict(cmd='importAsm', asm=source), dict(cmd='exportAsm'),
+            dict(cmd='moveNote', track=0, note=0, tick=24, pitch=61), dict(cmd='exportAsm'),
+            dict(cmd='render', seconds=3, path=paths[0]), dict(cmd='saveSession', path=session),
+            dict(cmd='undo'), dict(cmd='exportAsm'), dict(cmd='redo'), dict(cmd='exportAsm'),
+            dict(cmd='openSession', path=session), dict(cmd='exportAsm')])
+        if not all(r.get('ok') for r in rs):
+            return 'Tied voice-boundary relocation/history/reopen rejected: '+name
+        if rs[2]['asm'] != rs[8]['asm'] or rs[4]['asm'] != rs[10]['asm'] or rs[4]['asm'] != rs[12]['asm']:
+            return 'Tied voice-boundary history/reopen changed: '+name
+        for index in (3, 11):
+            notes = [(n['tick'], n['pitch'], n['len'], n['dur'], n['program'])
+                     for n in rs[index]['state']['tracks'][0]['notes'] if not n['rest']]
+            if notes != [(24,61,24,21,5),(48,68,12,anchor_dur,anchor_program)]:
+                return 'Tied voice-boundary articulation or following voice changed: '+name
+        for path, key in zip(paths[1:], ('$62','$63')):
+            # NoteAttributes resets slur itself; other voice controls retain it.
+            end_slur = '' if name == 'attributes' else '$01,'
+            canonical = prefix + (f'$01,$60,$01,$60,$01,{key},{boundary},{end_slur}'
+                f'{override}{key},{restore}$69,$17\nend: db $17\n')
+            captures = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=canonical),
+                dict(cmd='render',seconds=3,path=path)])
+            if not all(r.get('ok') for r in captures):
+                return 'Tied voice-boundary reference rejected: '+name
+        if not bounded_control_audio(paths[1],paths[0]) or bounded_control_audio(paths[1],paths[2]):
+            return 'Tied voice-boundary PCM reference/wrong-pitch failed: '+name
+
+
+def test_group_move_never_spills_channels():
+    """A rejected group member restores all members instead of occupying a spare voice."""
+    source = ('.base $0D20\ndw stop,stop,stop,stop,stop,stop,stop,melody\n'
+              'melody: db $08,5,$09,5,$06,$C0,$81,$82,$60,$05,$04,0,$60,$80,$17\n'
+              'stop: db $17\n')
+    setup = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=source)])[-1]
+    if not setup.get('ok'):
+        return 'Channel-preserving group fixture rejected'
+    notes = [n for n in setup['state']['tracks'][0]['notes'] if not n['rest']]
+    if len(notes) != 2 or any(not n['rest'] for t in setup['state']['tracks'][1:] for n in t['notes']):
+        return 'Channel-preserving group fixture must exercise two owner notes and spare voices'
+    items = [dict(track=0,tick=n['tick'],pitch=n['pitch']) for n in notes]
+    rs = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=source),dict(cmd='exportAsm'),
+        dict(cmd='moveNotes',items=items,dTick=48,dPitch=0),dict(cmd='exportAsm'),dict(cmd='state')])
+    if rs[3].get('ok'):
+        return 'Blocked group move succeeded by spilling or bypassing a live control'
+    if rs[2]['asm'] != rs[4]['asm'] or rs[1]['state']['tracks'] != rs[5]['state']['tracks']:
+        return 'Rejected group move did not restore every voice byte/state'
+
+
+def test_move_straddles_song_loop_end():
+    """A straddling move grows every aligned loop, preserving repeated PCM/history."""
+    header = '.base $0D20\ndw stop,stop,stop,stop,stop,stop,other,melody\n'
+    voice = '$08,5,$09,5,$06,0,'
+    other = 'other: db $08,5,$09,5,$06,$C0,$62,$60,$80,$16\ndw other\nstop: db $17\n'
+    source = header+'melody: db '+voice+'$60,$60,$81,$16\ndw melody\n'+other
+    setup = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=source)])[-1]
+    if not setup.get('ok'):
+        return 'Straddling loop fixture rejected'
+    note = next(n for n in setup['state']['tracks'][0]['notes'] if not n['rest'] and not n['loopRepeat'])
+    edited, reference = [os.path.join(TMP, 'straddle-'+name+'.wav') for name in ('edited','reference')]
+    session = os.path.join(TMP,'straddle.gtb')
+    rs = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=source),dict(cmd='exportAsm'),
+        dict(cmd='moveNote',track=0,note=note['i'],tick=36,pitch=60),dict(cmd='exportAsm'),
+        dict(cmd='render',seconds=6,path=edited),dict(cmd='saveSession',path=session),
+        dict(cmd='undo'),dict(cmd='exportAsm'),dict(cmd='redo'),dict(cmd='exportAsm'),
+        dict(cmd='openSession',path=session),dict(cmd='exportAsm')])
+    if not all(r.get('ok') for r in rs):
+        return 'Straddling loop move/history/reopen rejected'
+    if rs[2]['asm'] != rs[8]['asm'] or rs[4]['asm'] != rs[10]['asm'] or rs[4]['asm'] != rs[12]['asm']:
+        return 'Straddling loop history/reopen was not byte exact'
+    for index in (3,11):
+        loops = {t['index']:t['songLoop']['tick'] for t in rs[index]['state']['tracks'] if t.get('songLoop')}
+        if loops != {0:60,1:60}:
+            return 'Straddling loop move desynchronized channel periods'
+        notes = [(n['tick'],n['pitch'],n['len'],n['dur']) for n in rs[index]['state']['tracks'][0]['notes']
+                 if not n['rest'] and not n['loopRepeat']]
+        if notes != [(36,60,24,24)]:
+            return 'Straddling loop moved note changed its articulation'
+    canonical = header+'melody: db '+voice+'$80,$60,$81,$16\ndw melody\n'+other.replace('$80,$16','$80,$60,$16')
+    reference_rows = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=canonical),
+        dict(cmd='render',seconds=6,path=reference)])
+    if not all(r.get('ok') for r in reference_rows) or wav_bytes(edited) != wav_bytes(reference):
+        return 'Straddling loop repeated playback differs from the explicit padded reference'
+
+
+def test_move_preserves_interior_control_loop_entry():
+    """Retained LFO entry keeps its tick and executes the right prefix on every loop."""
+    header = '.base $0D20\ndw stop,stop,stop,stop,stop,stop,stop,melody\n'
+    voice = 'melody: db $08,5,$09,5,$06,$C0,$07,$7F,$19,$7F,$18,$C0,'
+    source = header+voice+'$60\nentry: db $1A,0,8,$60,$81,$16\ndw entry\nstop: db $17\n'
+    setup = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=source)])[-1]
+    if not setup.get('ok'):
+        return 'Interior control-loop fixture rejected'
+    note = next(n for n in setup['state']['tracks'][0]['notes'] if not n['rest'] and not n['loopRepeat'])
+    edited, reference, wrong = [os.path.join(TMP,'control-entry-'+n+'.wav') for n in ('edited','reference','wrong')]
+    session = os.path.join(TMP,'control-entry.gtb')
+    rs = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=source),dict(cmd='exportAsm'),
+        dict(cmd='moveNote',track=0,note=note['i'],tick=0,pitch=60),dict(cmd='exportAsm'),
+        dict(cmd='render',seconds=8,path=edited),dict(cmd='saveSession',path=session),
+        dict(cmd='undo'),dict(cmd='exportAsm'),dict(cmd='redo'),dict(cmd='exportAsm'),
+        dict(cmd='openSession',path=session),dict(cmd='exportAsm')])
+    if not all(r.get('ok') for r in rs):
+        return 'Interior control-loop move/history/reopen rejected'
+    if rs[2]['asm'] != rs[8]['asm'] or rs[4]['asm'] != rs[10]['asm'] or rs[4]['asm'] != rs[12]['asm']:
+        return 'Interior control-loop history/reopen changed bytes'
+    for index in (3,11):
+        track = rs[index]['state']['tracks'][0]
+        if track.get('songLoop') != dict(destTick=12,tick=48):
+            return 'Interior control-loop destination or period shifted'
+        notes = [(n['tick'],n['pitch'],n['len'],n['dur']) for n in track['notes']
+                 if not n['rest'] and not n['loopRepeat']]
+        if notes != [(0,60,24,18)]:
+            return 'Interior control-loop first-pass articulation changed'
+    for path,key in ((reference,'$61'),(wrong,'$62')):
+        canonical = header+voice+f'$01,{key},$01\nentry: db $1A,0,8,$06,$8A,{key},$06,$C0,$80,$16\ndw entry\nstop: db $17\n'
+        captures = _run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=canonical),
+            dict(cmd='render',seconds=8,path=path)])
+        if not all(r.get('ok') for r in captures):
+            return 'Interior control-loop reference rejected'
+    if wav_bytes(edited) != wav_bytes(reference) or wav_bytes(edited) == wav_bytes(wrong):
+        return 'Interior control-loop repeated PCM or wrong-pitch check failed'
+
+
+def test_group_move_consumes_dotted_rest_context():
+    """Native GUI recipe stays on its channel and consumes pending dotted silence exactly."""
+    session = os.path.join(TMP,'group-dotted.gtb')
+    edited, reference = [os.path.join(TMP,'group-dotted-'+n+'.wav') for n in ('edited','reference')]
+    setup = [dict(cmd='new'),dict(cmd='insertNote',track=0,tick=96,pitch=96,len=48),
+             dict(cmd='insertNote',track=0,tick=288,pitch=92,len=48)]
+    initial = _run_timing(setup)[-1]
+    if not initial.get('ok'):
+        return 'Native dotted group recipe setup rejected'
+    notes = [n for n in initial['state']['tracks'][0]['notes'] if not n['rest']]
+    if len(notes) != 2:
+        return 'Native dotted group recipe must contain two owner notes'
+    rs = _run_timing(setup+[dict(cmd='exportAsm'),dict(cmd='moveNotes',
+        items=[dict(track=0,tick=n['tick'],pitch=n['pitch']) for n in notes],dTick=48,dPitch=1),
+        dict(cmd='exportAsm'),dict(cmd='render',seconds=6,path=edited),dict(cmd='saveSession',path=session),
+        dict(cmd='undo'),dict(cmd='exportAsm'),dict(cmd='redo'),dict(cmd='exportAsm'),
+        dict(cmd='openSession',path=session),dict(cmd='exportAsm')])
+    if not all(r.get('ok') for r in rs):
+        return 'Native dotted group relocation/history/reopen rejected'
+    if rs[3]['asm'] != rs[9]['asm'] or rs[5]['asm'] != rs[11]['asm'] or rs[5]['asm'] != rs[13]['asm']:
+        return 'Native dotted group one-step history/reopen changed bytes'
+    for index in (4,12):
+        actual = [(t['index'],n['tick'],n['pitch'],n['len'],n['dur'])
+                  for t in rs[index]['state']['tracks'] for n in t['notes'] if not n['rest']]
+        if actual != [(0,144,97,48,36),(0,336,93,48,36)]:
+            return 'Native dotted group changed channel, timing or articulation'
+    reference_rows = _run_timing([dict(cmd='new'),
+        dict(cmd='insertNote',track=0,tick=144,pitch=97,len=48),
+        dict(cmd='insertNote',track=0,tick=336,pitch=93,len=48),dict(cmd='render',seconds=6,path=reference)])
+    if not all(r.get('ok') for r in reference_rows) or wav_bytes(edited) != wav_bytes(reference):
+        return 'Native dotted group PCM differs from the independently constructed destination song'
+
+
+def test_resize_after_dotted_move():
+    """Native canvas and inspector resizes remain editable after a composed move."""
+    setup = [dict(cmd='new'),dict(cmd='insertNote',track=0,tick=96,pitch=96,len=48),
+             dict(cmd='insertNote',track=0,tick=288,pitch=92,len=48),
+             dict(cmd='placeNote',track=0,note=1,tick=144,pitch=97)]
+    moved = _run_timing(setup)[-1]
+    if not moved.get('ok'):
+        return 'Canvas dotted move setup rejected'
+    selected = [(t['index'],n) for t in moved['state']['tracks'] for n in t['notes']
+                if not n['rest'] and n['tick']==144 and n['pitch']==97]
+    if len(selected) != 1:
+        return 'Canvas dotted move selection is not unique'
+    track,note = selected[0]
+    if 24 not in note['timingLengths']:
+        return 'Composed tie advertises only its first dotted segment timing to the canvas'
+    setup.append(dict(cmd='resizeNote',track=track,note=note['i'],len=24))
+    resized = _run_timing(setup)[-1]
+    if not resized.get('ok'):
+        return 'Canvas resize after dotted move rejected'
+    selected = [n for n in resized['state']['tracks'][track]['notes'] if not n['rest'] and n['tick']==144]
+    if len(selected) != 1 or selected[0]['len'] != 24:
+        return 'Canvas resize changed requested length or owner'
+    session = os.path.join(TMP,'resize-after-dotted-move.gtb')
+    edited,reference,wrong = [os.path.join(TMP,'resize-after-dotted-'+n+'.wav')
+                              for n in ('edited','reference','wrong')]
+    rows = _run_timing(setup+[dict(cmd='exportAsm'),
+        dict(cmd='resizeNote',track=track,note=selected[0]['i'],len=12),dict(cmd='exportAsm'),
+        dict(cmd='saveSession',path=session),dict(cmd='undo'),dict(cmd='exportAsm'),
+        dict(cmd='redo'),dict(cmd='exportAsm'),dict(cmd='openSession',path=session),dict(cmd='exportAsm'),
+        dict(cmd='render',seconds=6,path=edited)])
+    if not all(r.get('ok') for r in rows):
+        return 'Inspector resize after dotted move or history/reopen rejected'
+    if rows[5]['asm'] != rows[10]['asm'] or rows[7]['asm'] != rows[12]['asm'] or rows[7]['asm'] != rows[14]['asm']:
+        return 'Inspector resize after dotted move history/reopen changed bytes'
+    for index in (6,13):
+        actual = sorted((n['tick'],n['pitch'],n['len'],n['dur']) for t in rows[index]['state']['tracks']
+                        for n in t['notes'] if not n['rest'])
+        if actual != [(144,97,12,9),(288,92,48,36)]:
+            return 'Inspector resize after dotted move changed neighboring notes'
+    # Explicit driver reference, not a fresh single-command note: preserved
+    # controls and tied event dispatch can change PCM phase. Do not claim
+    # sample equality between different encodings solely from UI timing.
+    control_reference = (
+        '.base $0D20\ndw global,stop,stop,stop,stop,stop,stop,melody\n'
+        'global: db $05,$01,$C7,$07,$C0,$06,$C0,$08,$01,$09,$04,$17\nstop: db $17\n'
+        'melody: db $07,$C0,$06,$C0,$08,$08,$09,$06,$03,$C0,$A0,$09,$07,$03\n'
+        'db $02,$01,$2E,$02,$01,$06,$B8,$4E,$06,$C0\n'
+        'db $01,$01,$06,$AE,$02,$01,$20,$01,$06,$63,$02,$40,$06,$AE,$80,$06,$C0,$C0,$A9,$17\n')
+    references = []
+    for source,path in ((control_reference,reference),
+                        (control_reference.replace('$A9','$A1'),wrong)):
+        references.extend(_run_timing([dict(cmd='new'),dict(cmd='importAsm',asm=source),
+                                      dict(cmd='render',seconds=6,path=path)]))
+    if not all(r.get('ok') for r in references) or wav_bytes(edited) != wav_bytes(reference):
+        return 'Resized dotted move differs from explicit articulation/control PCM reference'
+    if wav_bytes(edited) == wav_bytes(wrong):
+        return 'Resized dotted move PCM failed wrong-pitch negative control'
 
 
 def test_consecutive_rest_edits():
@@ -578,6 +1105,42 @@ def test_session_roundtrip():
         return "song content lost in session round-trip"
 
 
+def test_all_channel_session_identity():
+    """Reversed display labels must never renumber saved notes or editor extras."""
+    session = os.path.join(TMP, "all-channel-identity.gtb")
+    ghosts = [{"track": i, "tick": 480 + i * 24, "pitch": 72 + i,
+               "len": 24, "reason": "identity-control"} for i in range(8)]
+    requests = [{"cmd": "new"}]
+    requests += [{"cmd": "insertNote", "track": i, "tick": i * 24,
+                  "pitch": 60 + i, "len": 24} for i in range(8)]
+    requests += [{"cmd": "exportAsm"},
+                 {"cmd": "saveSession", "path": session, "extra": {"ghosts": ghosts}}]
+    responses = run(requests)
+    if any(not r.get("ok") for r in responses):
+        return "all-channel identity fixture creation failed"
+    original = responses[-3]["state"]
+    asm = responses[-2]["asm"]
+    reopened = run([{"cmd": "openSession", "path": session}, {"cmd": "exportAsm"}])
+    if any(not r.get("ok") for r in reopened):
+        return "all-channel session reopen failed"
+    if reopened[0].get("extra", {}).get("ghosts") != ghosts:
+        return "saved ghost channel identities were changed"
+    if reopened[1]["asm"] != asm:
+        return "session reopen changed ASM channel/header encoding"
+
+    def signature(state):
+        return [(t["index"], [(n["tick"], n["pitch"], n["dur"], n["program"])
+                              for n in t["notes"] if not n["rest"]]) for t in state["tracks"]]
+
+    before = signature(original)
+    after = signature(reopened[0]["state"])
+    if [index for index, _ in before] != list(range(8)) or after != before:
+        return "session reopen renumbered or reassigned a channel"
+    for index, notes in after:
+        if len(notes) != 1 or notes[0][:2] != (index * 24, 60 + index):
+            return "distinct note markers no longer identify their requested channels"
+
+
 def test_track_merge():
     """optimize {merge:true} folds same-instrument non-overlapping tracks.
 
@@ -620,7 +1183,7 @@ def test_tied_track_merge():
     """Track consolidation preserves tied segments and destination voice state."""
     source = (".base $0D20\ndb 0\ndw end,end,end,end,end,end,src,dst\n"
               "dst: db $07,$C0,$06,$40,$08,8,$09,5,$63,$02,$80,$E0,$64,$17\n"
-              "src: db $07,$C0,$06,$C0,$08,8,$09,5,$A0,$81,$01,$81,$01,$17\n"
+              "src: db $07,$C0,$06,$C0,$08,8,$09,5,$A0,$01,$81,$01,$81,$17\n"
               "end: db $17\n")
     rs = _run_timing([{"cmd": "new"}, {"cmd": "importAsm", "asm": source},
                       {"cmd": "exportAsm"}, {"cmd": "optimize", "merge": True},
@@ -764,6 +1327,28 @@ def test_preview_single_note():
         return f"pop at start (first-25ms peak {first25ms})"
     if peak < 200:
         return f"preview too quiet (peak {peak})"
+
+
+def test_preview_outputs_are_immutable():
+    """Later previews must not truncate or replace a WAV already returned to the UI."""
+    controls = run([{"cmd": "open", "path": HAMLET},
+                    {"cmd": "previewKey", "pitch": 60, "program": 3}])
+    if not all(r.get("ok") for r in controls):
+        return "preview immutability control failed"
+    expected = wav_bytes(controls[-1]["wav"])
+    responses = run([{"cmd": "open", "path": HAMLET},
+                     {"cmd": "previewKey", "pitch": 60, "program": 3},
+                     {"cmd": "previewKey", "pitch": 72, "program": 3},
+                     {"cmd": "previewKey", "pitch": 60, "program": 3}])
+    if not all(r.get("ok") for r in responses):
+        return "preview immutability requests failed"
+    paths = [r["wav"] for r in responses[1:]]
+    if len(set(paths)) != len(paths):
+        return "later preview reuses an earlier WAV path"
+    if wav_bytes(paths[0]) != expected or wav_bytes(paths[2]) != expected:
+        return "later preview changed previously returned WAV bytes"
+    if wav_bytes(paths[1]) == expected:
+        return "different-pitch preview control was not distinct"
 
 
 def test_asm_roundtrip():
@@ -1458,8 +2043,20 @@ TESTS = [
     test_encoding_timing_dotted_context,
     test_encoding_timing_loop_roundtrip,
     test_encoding_timing_merged_ties,
+    test_driver_previous_slur_grouping,
     test_tied_move_contexts,
+    test_tied_move_lfo_boundary,
+    test_tied_move_voice_boundaries,
+    test_group_move_never_spills_channels,
+    test_move_straddles_song_loop_end,
+    test_move_preserves_interior_control_loop_entry,
+    test_group_move_consumes_dotted_rest_context,
+    test_resize_after_dotted_move,
     test_consecutive_rest_edits,
+    test_timing_control_rest_spans,
+    test_octave_control_rest_spans,
+    test_lfo_control_rest_spans,
+    test_lfo_slur_rest_spans,
     test_loop_body_extend,
     test_end_song_loop,
     test_loop_append_sync_and_octave,
@@ -1480,10 +2077,12 @@ TESTS = [
     test_nonripple_resize,
     test_place_note_relocation,
     test_session_roundtrip,
+    test_all_channel_session_identity,
     test_track_merge,
     test_shared_song_edit,
     test_relayout_render_parity,
     test_preview_single_note,
+    test_preview_outputs_are_immutable,
     test_asm_roundtrip,
     test_lossless_midi_roundtrip,
     test_generic_midi_import,

@@ -341,6 +341,16 @@ bool ConvertMidiToSpc(const fs::path& inputMidiPath,
     return false;
   }
 
+  // This canonical Goof Troop allocation ends before driver/sample memory.
+  // Reject before writing either output; do not silently overwrite that memory.
+  if (options.version == CAPCOMSNES_V1_BGM_IN_LIST && options.baseAddress == 0x0D20 &&
+      sequenceBytes.size() > 0x4000 - 0x0D20) {
+    if (outError != nullptr) {
+      *outError = "Converted sequence exceeds the 13024-byte Goof Troop song allocation";
+    }
+    return false;
+  }
+
   if (!options.sequenceOutputPath.empty()) {
     if (!WriteFileBytes(options.sequenceOutputPath, sequenceBytes, outError)) {
       return false;

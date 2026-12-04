@@ -29,6 +29,7 @@ ENGINE = Path(os.environ.get("GTB_TEST_ENGINE", ROOT / "build/win-x64/bin/gtb-en
 ROM = Path(os.environ.get("GTB_TEST_ROM", WORKSPACE / "Roms/Goof Troop (U) [!].smc"))
 BANK = Path(os.environ.get("GTB_SOUNDBANK", WORKSPACE / "Music Sources/SPC/08 Hamlet.spc"))
 TABLE = 0x20000
+SLOT_COUNT = 35  # Stock disassembly: 105-byte table, then boot upload at $848069.
 
 
 def run_engine(*requests):
@@ -271,11 +272,11 @@ class RomSafety(unittest.TestCase):
                 self.assertEqual(out.read_bytes(), before)
 
     def test_all_256_loader_bank_bytes_resolve_via_or(self):
-        for group in range(0, 256, 48):
+        for group in range(0, 256, SLOT_COUNT):
             rom = expanded(self.stock, 0x400000)
             expected = {}
-            rom[TABLE:TABLE + 48 * 3] = bytes(48 * 3)
-            for slot, byte2 in enumerate(range(group, min(group + 48, 256))):
+            rom[TABLE:TABLE + SLOT_COUNT * 3] = bytes(SLOT_COUNT * 3)
+            for slot, byte2 in enumerate(range(group, min(group + SLOT_COUNT, 256))):
                 # Literal bus read address, with a unique size for each bank.
                 cpu = ((0x84 | byte2) << 16) | 0xe000
                 pc = ((cpu & 0x7f0000) >> 1) | 0x6000
@@ -295,6 +296,7 @@ class RomSafety(unittest.TestCase):
         invalid.append(("truncated", self.clean[:-1], 0x10))
         invalid.append(("odd-size", self.clean + bytes(0x8000), 0x10))
         invalid.append(("invalid-slot", self.clean, 0x30))
+        invalid.append(("first-slot-outside-table", self.clean, SLOT_COUNT))
         invalid.append(("driver-slot", self.clean, 0))
         for label, position in (("mapper", 0x7fd5), ("decoder", 0x1903), ("stream-loop", 0x1928)):
             bad = bytearray(self.clean)

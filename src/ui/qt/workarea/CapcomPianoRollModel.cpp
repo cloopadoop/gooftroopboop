@@ -79,6 +79,28 @@ bool isDotted(uint8_t noteAttributes) {
   return (noteAttributes & CAPCOM_SNES_MASK_NOTE_DOTTED) != 0;
 }
 
+bool isPreservableVoiceControl(const CapcomCmdIR& command) {
+  switch (command.type) {
+    case CapcomCmdType::ToggleOctaveUp:
+      return command.sizeBytes == 1 && command.params.empty();
+    case CapcomCmdType::NoteAttributes:
+    case CapcomCmdType::Duration:
+    case CapcomCmdType::ProgramChange:
+    case CapcomCmdType::Volume:
+    case CapcomCmdType::Pan:
+    case CapcomCmdType::MasterVolume:
+    case CapcomCmdType::Transpose:
+    case CapcomCmdType::GlobalTranspose:
+    case CapcomCmdType::ReleaseRate:
+    case CapcomCmdType::EchoOnOff:
+    case CapcomCmdType::Tuning:
+    case CapcomCmdType::PortamentoTime:
+      return command.sizeBytes == 2 && command.params.size() == 1;
+    default:
+      return false;
+  }
+}
+
 bool isTriplet(uint8_t noteAttributes) {
   return (noteAttributes & CAPCOM_SNES_MASK_NOTE_TRIPLET) != 0;
 }
@@ -490,7 +512,8 @@ bool CapcomPianoRollModel::buildRests(uint32_t ticks, bool dotted, bool triplet,
 
 bool CapcomPianoRollModel::replaceTimedEvent(int trackIndex, uint32_t offset,
                                            const std::vector<CapcomCmdIR> &commands, std::string *error,
-                                           int replaceCount) {
+                                           int replaceCount, bool allowTimingControls, bool preserveOctave,
+                                           bool preserveVoiceControls) {
   const auto *data = trackData(trackIndex);
   if (commands.empty() || !data || rejectBorrowed(trackIndex, offset, error) || !irTrack(trackIndex, error)) {
     return false;
@@ -498,6 +521,7 @@ bool CapcomPianoRollModel::replaceTimedEvent(int trackIndex, uint32_t offset,
   const int ti = m_ir->findTrackIndexByStartOffset(data->trackOffset);
   const int ci = m_ir->findCmdIndexByOffset(ti, offset);
   const auto *stream = m_ir->track(ti);
+  std::vector<std::pair<uint32_t, int>> preservedEntries;
   if (!stream || ci < 0 || replaceCount < 1 ||
       static_cast<size_t>(ci) + static_cast<size_t>(replaceCount) > stream->cmds.size()) {
     if (error) *error = "Cannot locate the complete timing range.";
@@ -506,30 +530,66 @@ bool CapcomPianoRollModel::replaceTimedEvent(int trackIndex, uint32_t offset,
   }
   if (replaceCount > 1) {
     std::unordered_set<uint32_t> interior;
+    uint32_t expectedOffset = offset;
     for (int i = 0; i < replaceCount; ++i) {
       const auto &event = stream->cmds[ci + i];
-      if (event.type != CapcomCmdType::Rest || event.origAbsOffset != offset + i) {
+      const bool timingControl = allowTimingControls &&
+          (event.type == CapcomCmdType::ToggleTriplet || event.type == CapcomCmdType::DottedNoteOn ||
+           (preserveOctave && event.type == CapcomCmdType::ToggleSlur));
+      const bool octaveControl = preserveOctave && event.type == CapcomCmdType::Octave &&
+          event.sizeBytes == 2 && event.params.size() == 1;
+      const bool lfoControl = preserveOctave && event.type == CapcomCmdType::LFO &&
+          event.sizeBytes == 3 && event.params.size() == 2 && event.params[0] <= 3;
+      const bool voiceControl = preserveVoiceControls && isPreservableVoiceControl(event);
+      if ((event.type != CapcomCmdType::Rest && !timingControl && !octaveControl && !lfoControl && !voiceControl) ||
+          (!octaveControl && !lfoControl && !voiceControl && event.sizeBytes != 1) ||
+          event.origAbsOffset != expectedOffset) {
         if (error) *error = "Rest range crosses a control or timing command.";
         m_ir.reset();
         return false;
       }
-      if (i > 0) interior.insert(event.origAbsOffset);
+      expectedOffset += event.sizeBytes;
+      if (i > 0 || preserveOctave) interior.insert(event.origAbsOffset);
     }
     // Interior entry points have independent timing semantics. Do not erase
     // their delays, or redirect a jump to a different tick by deleting them.
     for (int other = 0; other < CapcomSeqIR::MAX_TRACKS; ++other) {
       const auto *candidate = m_ir->track(other);
       if (!candidate) continue;
-      bool protectedRange = interior.count(candidate->origTrackStartAbs) != 0;
+      bool protectedRange = interior.count(candidate->origTrackStartAbs) != 0 &&
+          (other != ti || !preserveOctave);
+      bool loopEntry = false;
       for (const auto &event : candidate->cmds) {
         if (other != ti && interior.count(event.origAbsOffset)) protectedRange = true;
         if ((event.type == CapcomCmdType::Goto || event.type == CapcomCmdType::RepeatUntil ||
-             event.type == CapcomCmdType::RepeatBreak) && interior.count(event.destWord)) {
+             event.type == CapcomCmdType::RepeatBreak) && interior.count(event.destWord) &&
+            !(other == ti && preserveOctave && event.destWord == offset)) {
+          if (other == ti && preserveVoiceControls) {
+            const auto target = std::find_if(commands.begin(), commands.end(), [&](const auto &replacement) {
+              return replacement.origAbsOffset == event.destWord &&
+                  (isPreservableVoiceControl(replacement) || replacement.type == CapcomCmdType::LFO ||
+                   replacement.type == CapcomCmdType::Octave || replacement.type == CapcomCmdType::ToggleSlur ||
+                   replacement.type == CapcomCmdType::ToggleTriplet);
+            });
+            if (target != commands.end()) {
+              preservedEntries.emplace_back(event.origAbsOffset, static_cast<int>(target - commands.begin()));
+              continue;
+            }
+          }
+          // The first replacement command retains this exact original entry
+          // and executes its timing/context prefix. Later entries and foreign
+          // channels still have independent semantics and remain protected.
           protectedRange = true;
+          loopEntry = true;
         }
       }
       if (protectedRange) {
-        if (error) *error = "Rest range contains a shared or loop entry point; no edit was made.";
+        if (error) {
+          *error = loopEntry ?
+              (other == ti ? "Rest range contains an interior loop entry point; no edit was made." :
+                             "Rest range contains a foreign loop entry point; no edit was made.") :
+              "Rest range contains a shared channel entry point; no edit was made.";
+        }
         m_ir.reset();
         return false;
       }
@@ -559,6 +619,18 @@ bool CapcomPianoRollModel::replaceTimedEvent(int trackIndex, uint32_t offset,
       m_ir.reset();
       return false;
     }
+  }
+  for (const auto &[entryOffset, replacementIndex] : preservedEntries) {
+    const int entryIndex = m_ir->findCmdIndexByOffset(ti, entryOffset);
+    auto *editedStream = m_ir->track(ti);
+    if (!editedStream || entryIndex < 0) {
+      if (error) *error = "Cannot preserve the loop control entry; no edit was made.";
+      m_ir.reset();
+      return false;
+    }
+    auto &entry = editedStream->cmds[entryIndex];
+    entry.destTrackIndex = ti;
+    entry.destCmdIndex = ci + replacementIndex;
   }
   const auto before = captureRawSnapshot();
   if (!m_ir->serializeToRaw(m_raw, error)) {
@@ -654,6 +726,7 @@ bool CapcomPianoRollModel::parseTrack(int trackIndex, uint32_t trackOffset, Capc
 
   CapcomNoteEvent *lastNote = nullptr;
   int lastKey = -1;
+  bool previousNoteSlurred = false;
 
   for (const auto &step : traversal.steps) {
     const auto &cmd = step.cmd;
@@ -672,10 +745,12 @@ bool CapcomPianoRollModel::parseTrack(int trackIndex, uint32_t trackOffset, Capc
                                    cmd.transpose, cmd.globalTranspose);
         }
 
-        if (!isRest && slurred && lastNote && midiKey == lastKey && lastNote->isSongLoopReplay == replay) {
+        if (!isRest && previousNoteSlurred && lastNote && midiKey == lastKey &&
+            lastNote->isSongLoopReplay == replay) {
           lastNote->durationTicks += step.durationTicks;
           lastNote->deltaTicks += step.deltaTicks;
           lastNote->segments.push_back(cmd);
+          previousNoteSlurred = slurred;
           break;
         }
 
@@ -710,9 +785,11 @@ bool CapcomPianoRollModel::parseTrack(int trackIndex, uint32_t trackOffset, Capc
         if (isRest) {
           lastNote = nullptr;
           lastKey = -1;
+          previousNoteSlurred = false;
         } else {
           lastNote = &outTrack.notes.back();
           lastKey = midiKey;
+          previousNoteSlurred = slurred;
         }
         break;
       }
@@ -1267,6 +1344,299 @@ bool CapcomPianoRollModel::AppendNoteAtTick(int trackIndex,
   return true;
 }
 
+bool CapcomPianoRollModel::insertAcrossOctaveRests(int trackIndex, size_t firstNote, uint32_t tick,
+                                                 int midiKey, uint32_t length, std::string *error,
+                                                 const CapcomNoteEvent *sourceNote, bool preserveAutomation) {
+  auto fail = [&](const char *message) {
+    if (error) *error = message;
+    m_ir.reset();
+    return false;
+  };
+  const auto *data = trackData(trackIndex);
+  if (!data || firstNote >= data->notes.size() || length == 0 ||
+      length > std::numeric_limits<uint32_t>::max() - tick) {
+    return fail("Cannot preserve this note across a setting boundary; no edit was made.");
+  }
+  const uint32_t end = tick + length;
+  uint32_t loopPadding = 0;
+  size_t lastNote = firstNote;
+  uint32_t silentEnd = data->notes[firstNote].startTick;
+  for (; lastNote < data->notes.size(); ++lastNote) {
+    const auto &rest = data->notes[lastNote];
+    if (!rest.isRest || rest.isSongLoopReplay || rest.startTick != silentEnd ||
+        rest.deltaTicks != lengthFromIndex(rest.lenIndex, rest.dotted, rest.triplet) ||
+        rest.deltaTicks > std::numeric_limits<uint32_t>::max() - silentEnd) {
+      return fail("Requested length exceeds the available rest; no edit was made.");
+    }
+    silentEnd += rest.deltaTicks;
+    if (silentEnd >= end) break;
+    // A move may begin inside the final rest and finish past the GOTO.
+    // Extend that rest's virtual capacity, not the replayed loop events.
+    if (sourceNote && preserveAutomation && data->hasSongLoop && silentEnd == data->songLoopTick) {
+      loopPadding = end - silentEnd;
+      break;
+    }
+  }
+  if (lastNote >= data->notes.size() || !irTrack(trackIndex, error)) {
+    return fail("Requested length exceeds the available rest; no edit was made.");
+  }
+  const auto &first = data->notes[firstNote];
+  const auto &last = data->notes[lastNote];
+  const uint32_t sounding = sourceNote ? sourceNote->durationTicks :
+      durationFromLength(length, first.durationRate, first.slurred);
+  if (sounding > length || tick + sounding <= last.startTick) {
+    return fail("Cannot preserve articulation across this setting boundary; no edit was made.");
+  }
+  const int ti = m_ir->findTrackIndexByStartOffset(data->trackOffset);
+  const int begin = m_ir->findCmdIndexByOffset(ti, first.rawOffset);
+  const int finish = m_ir->findCmdIndexByOffset(ti, last.rawOffset);
+  const auto *stream = m_ir->track(ti);
+  if (!stream || begin < 0 || finish < begin) {
+    return fail("Cannot locate the complete rest range; no edit was made.");
+  }
+  if (loopPadding && (static_cast<size_t>(finish + 1) >= stream->cmds.size() ||
+      stream->cmds[finish + 1].type != CapcomCmdType::Goto ||
+      stream->cmds[finish + 1].origAbsOffset != data->songLoopGotoOffset)) {
+    return fail("Cannot extend a rest across this loop terminal; no edit was made.");
+  }
+  std::vector<CapcomCmdIR> commands;
+  auto control = [&](CapcomCmdType type, uint8_t status, int value = -1) {
+    CapcomCmdIR cmd;
+    cmd.type = type;
+    cmd.statusByte = status;
+    cmd.sizeBytes = value < 0 ? 1 : 2;
+    if (value >= 0) cmd.params = {static_cast<uint8_t>(value)};
+    commands.push_back(cmd);
+  };
+  size_t restIndex = firstNote;
+  // Explicit moves and resizes retain destination automation. Optimization must not
+  // inherit that permission: moving a voice into different gain/pan context
+  // is an edit, not necessarily a sound-preserving consolidation.
+  const bool preserveVoiceControls = sourceNote && preserveAutomation;
+  for (int index = begin; index <= finish; ++index) {
+    const auto &original = stream->cmds[index];
+    if (original.type != CapcomCmdType::Rest) {
+      if (original.type != CapcomCmdType::ToggleTriplet && original.type != CapcomCmdType::DottedNoteOn &&
+          original.type != CapcomCmdType::Octave && original.type != CapcomCmdType::LFO &&
+          original.type != CapcomCmdType::ToggleSlur &&
+          !(preserveVoiceControls && isPreservableVoiceControl(original))) {
+        switch (original.type) {
+          case CapcomCmdType::NoteAttributes:
+          case CapcomCmdType::ToggleOctaveUp:
+            return fail("Rest range crosses a note-attribute control; no edit was made.");
+          case CapcomCmdType::Tempo:
+            return fail("Rest range crosses a tempo control; no edit was made.");
+          case CapcomCmdType::Tuning:
+          case CapcomCmdType::PortamentoTime:
+            return fail("Rest range crosses a tuning or portamento control; no edit was made.");
+          case CapcomCmdType::RepeatUntil:
+          case CapcomCmdType::RepeatBreak:
+          case CapcomCmdType::Goto:
+            return fail("Rest range crosses a loop control; no edit was made.");
+          case CapcomCmdType::End:
+            return fail("Rest range crosses a track-end control; no edit was made.");
+          default:
+            return fail("Rest range crosses a live setting or control; no edit was made.");
+        }
+      }
+      commands.push_back(original);
+      continue;
+    }
+    if (restIndex > lastNote || original.origAbsOffset != data->notes[restIndex].rawOffset) {
+      return fail("Cannot map the complete rest range; no edit was made.");
+    }
+    const auto &rest = data->notes[restIndex++];
+    uint32_t restEnd = rest.startTick + rest.deltaTicks;
+    // Adjacent event bytes without an intervening control are one silent
+    // capacity span. Keeping an artificial boundary can make a short tied
+    // shrink unrepresentable even though its total timing/articulation fits.
+    while (preserveVoiceControls && index < finish && restIndex <= lastNote &&
+           stream->cmds[index + 1].type == CapcomCmdType::Rest) {
+      const auto &next = data->notes[restIndex];
+      if (stream->cmds[index + 1].origAbsOffset != next.rawOffset || next.startTick != restEnd ||
+          next.triplet != rest.triplet || next.slurred != rest.slurred ||
+          next.durationRate != rest.durationRate || next.program != rest.program ||
+          next.octave != rest.octave || next.octaveUp != rest.octaveUp ||
+          next.transpose != rest.transpose || next.globalTranspose != rest.globalTranspose) {
+        break;
+      }
+      restEnd += next.deltaTicks;
+      ++restIndex;
+      ++index;
+    }
+    if (restIndex - 1 == lastNote) {
+      restEnd += loopPadding;
+    }
+    const uint32_t segmentStart = std::max(tick, rest.startTick);
+    const uint32_t segmentEnd = std::min(end, restEnd);
+    const uint32_t leading = segmentStart - rest.startTick;
+    if (leading > 0 && !buildRests(leading, rest.dotted, rest.triplet, commands)) {
+      return fail("Leading rest is not representable; no edit was made.");
+    }
+    int chosenOctave = rest.octave;
+    int key = midiKey - rest.transpose - rest.globalTranspose - (rest.octaveUp ? 24 : 0) - chosenOctave * 12 + 1;
+    if (key < 1 || key > 31) {
+      int bestDistance = 100;
+      for (int octaveValue = 0; octaveValue < 8; ++octaveValue) {
+        const int candidate = midiKey - rest.transpose - rest.globalTranspose -
+            (rest.octaveUp ? 24 : 0) - octaveValue * 12 + 1;
+        if (candidate >= 1 && candidate <= 31 && std::abs(octaveValue - rest.octave) < bestDistance) {
+          chosenOctave = octaveValue;
+          key = candidate;
+          bestDistance = std::abs(octaveValue - rest.octave);
+        }
+      }
+    }
+    if (key < 1 || key > 31) {
+      return fail("Pitch cannot be represented across this setting boundary; no edit was made.");
+    }
+    // Intersect destination rest boundaries with the source's articulation
+    // boundaries. A displayed tie may contain different duration/program
+    // states; flattening it to one terminal duration loses that information.
+    uint32_t pieceStart = segmentStart;
+    while (pieceStart < segmentEnd) {
+      uint32_t pieceEnd = segmentEnd;
+      uint32_t sourceEnd = end;
+      uint32_t soundEnd = tick + sounding;
+      uint8_t program = sourceNote ? sourceNote->program : rest.program;
+      bool sourceSlurred = false;
+      if (sourceNote && sourceNote->segments.size() > 1) {
+        uint32_t sourceStart = tick;
+        bool located = false;
+        for (const auto &source : sourceNote->segments) {
+          const uint32_t sourceLength = lengthFromIndex(source.lenIndex, isDotted(source.noteAttributes),
+                                                       isTriplet(source.noteAttributes));
+          if (sourceLength == 0 || sourceLength > end - sourceStart) {
+            return fail("Invalid source articulation span; no edit was made.");
+          }
+          sourceEnd = sourceStart + sourceLength;
+          if (pieceStart < sourceEnd) {
+            pieceEnd = std::min(pieceEnd, sourceEnd);
+            sourceSlurred = isSlurred(source.noteAttributes);
+            soundEnd = sourceStart + durationFromLength(sourceLength, source.durationRate, sourceSlurred);
+            program = source.program;
+            located = true;
+            break;
+          }
+          sourceStart = sourceEnd;
+        }
+        if (!located) return fail("Incomplete source articulation span; no edit was made.");
+      }
+      const bool continued = pieceEnd < sourceEnd || sourceSlurred;
+      const uint32_t pieceLength = pieceEnd - pieceStart;
+      uint8_t rate = rest.durationRate;
+      if (!continued && (soundEnd <= pieceStart || soundEnd > pieceEnd)) {
+        return fail("Cannot preserve articulation across this setting boundary; no edit was made.");
+      }
+      const uint32_t desired = continued ? pieceLength : soundEnd - pieceStart;
+      std::vector<CapcomCmdIR> prefixCommands, terminalCommands;
+      uint32_t prefixLength = 0;
+      bool represented = false;
+      const auto lengths = supportedNoteLengths();
+      for (auto it = lengths.rbegin(); it != lengths.rend(); ++it) {
+        if (*it > pieceLength) continue;
+        const uint32_t prefix = pieceLength - *it;
+        if (prefix >= desired) continue;
+        std::vector<CapcomCmdIR> trialPrefix, trialTerminal;
+        const bool incomingDotted = pieceStart == rest.startTick && rest.dotted;
+        if (!buildRests(prefix, prefix > 0 && incomingDotted, rest.triplet, trialPrefix) ||
+            !buildTimedEvent(*it, static_cast<uint8_t>(key), prefix == 0 && incomingDotted,
+                             rest.triplet, trialTerminal)) continue;
+        int bestDistance = 1000;
+        bool found = continued;
+        if (!continued) {
+          for (int candidate = 0; candidate < 256; ++candidate) {
+            if (durationFromLength(*it, static_cast<uint8_t>(candidate), false) == desired - prefix &&
+                std::abs(candidate - rest.durationRate) < bestDistance) {
+              rate = static_cast<uint8_t>(candidate);
+              bestDistance = std::abs(candidate - rest.durationRate);
+              found = true;
+            }
+          }
+        }
+        if (!found) continue;
+        for (auto &event : trialPrefix) {
+          if (event.type == CapcomCmdType::Rest) {
+            event.type = CapcomCmdType::Note;
+            event.keyIndex = static_cast<uint8_t>(key);
+            event.statusByte = static_cast<uint8_t>((event.lenIndex << 5) | key);
+          }
+        }
+        prefixLength = prefix;
+        prefixCommands = std::move(trialPrefix);
+        terminalCommands = std::move(trialTerminal);
+        represented = true;
+        break;
+      }
+      if (!represented) return fail("Note articulation is not representable; no edit was made.");
+      if (chosenOctave != rest.octave) control(CapcomCmdType::Octave, 0x09, chosenOctave);
+      if (program != rest.program) control(CapcomCmdType::ProgramChange, 0x08, program);
+      const bool prefixSlur = prefixLength > 0 || continued;
+      if (prefixSlur != rest.slurred) control(CapcomCmdType::ToggleSlur, 0x01);
+      commands.insert(commands.end(), prefixCommands.begin(), prefixCommands.end());
+      if (prefixSlur != continued) control(CapcomCmdType::ToggleSlur, 0x01);
+      if (rate != rest.durationRate) control(CapcomCmdType::Duration, 0x06, rate);
+      commands.insert(commands.end(), terminalCommands.begin(), terminalCommands.end());
+      if (program != rest.program) control(CapcomCmdType::ProgramChange, 0x08, rest.program);
+      if (rate != rest.durationRate) control(CapcomCmdType::Duration, 0x06, rest.durationRate);
+      if (continued != rest.slurred) control(CapcomCmdType::ToggleSlur, 0x01);
+      if (chosenOctave != rest.octave) control(CapcomCmdType::Octave, 0x09, rest.octave);
+      pieceStart = pieceEnd;
+    }
+    if (restEnd > segmentEnd && !buildRests(restEnd - segmentEnd, false, rest.triplet, commands)) {
+      return fail("Trailing rest is not representable; no edit was made.");
+    }
+  }
+  if (loopPadding) {
+    std::set<int> padded;
+    for (const auto &other : m_tracks) {
+      if (!other.hasSongLoop || other.songLoopTick != data->songLoopTick || other.trackOffset == data->trackOffset) {
+        continue;
+      }
+      const int otherIR = m_ir->findTrackIndexByStartOffset(other.trackOffset);
+      const int home = homeTrackOfOffset(other.songLoopGotoOffset);
+      if (otherIR < 0 || home < 0 || m_tracks[static_cast<size_t>(home)].trackOffset != other.trackOffset) {
+        return fail("Cannot safely synchronize a shared loop terminal; no edit was made.");
+      }
+      if (!padded.insert(otherIR).second) continue;
+      const int terminalIndex = m_ir->findCmdIndexByOffset(otherIR, other.songLoopGotoOffset);
+      CapcomTrackTraversalResult traversal;
+      if (terminalIndex < 0 || !CapcomTrackTraversal::Traverse(m_raw, other.trackOffset, &traversal, error)) {
+        return fail("Cannot resolve another channel's loop context; no edit was made.");
+      }
+      const CapcomCmdIR *terminal = nullptr;
+      for (const auto &step : traversal.steps) {
+        if (step.cmd.origAbsOffset == other.songLoopGotoOffset) {
+          terminal = &step.cmd;
+          break;
+        }
+      }
+      std::vector<CapcomCmdIR> rests;
+      if (!terminal || !buildRests(loopPadding, isDotted(terminal->noteAttributes),
+                                  isTriplet(terminal->noteAttributes), rests)) {
+        return fail("Synchronized loop padding is not representable; no edit was made.");
+      }
+      for (size_t i = 0; i < rests.size(); ++i) {
+        if (!m_ir->insertCommand(otherIR, terminalIndex + static_cast<int>(i), rests[i])) {
+          return fail("Cannot insert synchronized loop padding; no edit was made.");
+        }
+      }
+      const int shiftedTerminal = terminalIndex + static_cast<int>(rests.size());
+      for (int t = 0; t < CapcomSeqIR::MAX_TRACKS; ++t) {
+        auto *otherStream = m_ir->track(t);
+        if (!otherStream) continue;
+        for (auto &command : otherStream->cmds) {
+          if (command.destTrackIndex == otherIR && command.destCmdIndex == shiftedTerminal) {
+            command.destCmdIndex = terminalIndex;
+          }
+        }
+      }
+    }
+  }
+  return replaceTimedEvent(trackIndex, first.rawOffset, commands, error, finish - begin + 1, true, true,
+                           preserveVoiceControls);
+}
+
 bool CapcomPianoRollModel::InsertNoteAtTick(int track_index,
                                             uint32_t tick,
                                             int midi_key,
@@ -1274,7 +1644,7 @@ bool CapcomPianoRollModel::InsertNoteAtTick(int track_index,
                                             uint32_t *out_tick,
                                             uint32_t *out_duration_diff,
                                             std::string *error,
-                                            const CapcomNoteEvent *sourceNote) {
+                                            const CapcomNoteEvent *sourceNote, bool preserveAutomation) {
   if (out_tick) {
     *out_tick = 0;
   }
@@ -1334,29 +1704,50 @@ bool CapcomPianoRollModel::InsertNoteAtTick(int track_index,
   if (note.isRest) {
     const uint32_t leading = tick - note.startTick;
     uint32_t available = base_len;
-    int replaceCount = 1;
-    // Consume only as much consecutive silent space as needed. Source-byte
-    // adjacency excludes intervening program, articulation and loop commands.
+    int restCount = 1;
+    // Triplet/dotted controls affect encoding, not a sounding voice. Their
+    // silent timing can be rebuilt provided the outgoing persistent mode is
+    // restored. Other controls and independent entry points remain barriers.
     while (target_len_ticks > available - leading &&
-           static_cast<size_t>(note_index + replaceCount) < data->notes.size()) {
-      const auto &next = data->notes[static_cast<size_t>(note_index + replaceCount)];
-      if (!next.isRest || next.isSongLoopReplay || next.rawOffset != note.rawOffset + replaceCount ||
+           static_cast<size_t>(note_index + restCount) < data->notes.size()) {
+      const auto &previous = data->notes[static_cast<size_t>(note_index + restCount - 1)];
+      const auto &next = data->notes[static_cast<size_t>(note_index + restCount)];
+      bool timingOnly = next.rawOffset > previous.rawOffset;
+      for (uint32_t offset = previous.rawOffset + 1; timingOnly && offset < next.rawOffset; ++offset) {
+        timingOnly = m_raw->isValidOffset(offset) &&
+            (m_raw->readByte(offset) == 0x00 || m_raw->readByte(offset) == 0x02);
+      }
+      if (!next.isRest || next.isSongLoopReplay || !timingOnly ||
           next.startTick != note.startTick + available ||
-          next.deltaTicks != lengthFromIndex(next.lenIndex, next.dotted, next.triplet)) break;
+          next.deltaTicks != lengthFromIndex(next.lenIndex, next.dotted, next.triplet) ||
+          next.deltaTicks > std::numeric_limits<uint32_t>::max() - available) {
+        break;
+      }
       available += next.deltaTicks;
-      ++replaceCount;
+      ++restCount;
     }
     // A finite track may grow at its end. There are no downstream events to
     // displace when this rest range is followed immediately by END.
-    const uint32_t afterRange = note.rawOffset + replaceCount;
+    const auto &lastRest = data->notes[static_cast<size_t>(note_index + restCount - 1)];
+    const uint32_t afterRange = lastRest.rawOffset + 1;
+    const int replaceCount = static_cast<int>(afterRange - note.rawOffset);
     if (target_len_ticks > available - leading &&
-        static_cast<size_t>(note_index + replaceCount) == data->notes.size() &&
+        static_cast<size_t>(note_index + restCount) == data->notes.size() &&
         m_raw->isValidOffset(afterRange) && m_raw->readByte(afterRange) == 0x17 &&
         target_len_ticks <= std::numeric_limits<uint32_t>::max() - leading) {
       available = leading + target_len_ticks;
     }
     if (target_len_ticks == 0 || target_len_ticks > available - leading) {
       if (error) {
+        error->clear();
+      }
+      if (target_len_ticks > 0 && insertAcrossOctaveRests(track_index, static_cast<size_t>(note_index),
+                                                       tick, midi_key, target_len_ticks, error, sourceNote,
+                                                       preserveAutomation)) {
+        if (out_tick) *out_tick = tick;
+        return true;
+      }
+      if (error && error->empty()) {
         *error = "Requested length exceeds the available rest; no edit was made.";
       }
       return false;
@@ -1378,12 +1769,29 @@ bool CapcomPianoRollModel::InsertNoteAtTick(int track_index,
                                       note.durationRate, note.program, sourceNote, commands);
     }
     if (!generated || (trailing > 0 && !buildRests(trailing, false, note.triplet, commands))) {
+      if (sourceNote && preserveAutomation &&
+          insertAcrossOctaveRests(track_index, static_cast<size_t>(note_index), tick, midi_key,
+                                 target_len_ticks, error, sourceNote, preserveAutomation)) {
+        if (out_tick) {
+          *out_tick = tick;
+        }
+        return true;
+      }
       if (error) {
-        *error = "Position or length is not representable in this timing context; no edit was made.";
+        if (error->empty()) {
+          *error = "Position or length is not representable in this timing context; no edit was made.";
+        }
       }
       return false;
     }
-    if (!replaceTimedEvent(track_index, note.rawOffset, commands, error, replaceCount)) {
+    if (lastRest.triplet != note.triplet) {
+      CapcomCmdIR restore;
+      restore.type = CapcomCmdType::ToggleTriplet;
+      restore.statusByte = 0x00;
+      restore.sizeBytes = 1;
+      commands.push_back(restore);
+    }
+    if (!replaceTimedEvent(track_index, note.rawOffset, commands, error, replaceCount, true)) {
       return false;
     }
     if (out_tick) {
@@ -2013,7 +2421,7 @@ bool CapcomPianoRollModel::MoveNote(int trackIndex,
                         note.deltaTicks,
                         &insertedTick,
                         &durationDiff,
-                        &tmpError, &note);
+                        &tmpError, &note, true);
   if (!inserted && tmpError.find("No event at this position") != std::string::npos) {
     tmpError.clear();
     inserted = AppendNoteAtTick(trackIndex, clampedTick, clampedMidi, note.deltaTicks, &tmpError, &note);
@@ -3489,12 +3897,17 @@ CapcomPianoRollModel::EditTransaction::~EditTransaction() {
   }
 }
 
-bool CapcomPianoRollModel::EditTransaction::commit(std::string *error) {
+bool CapcomPianoRollModel::EditTransaction::commit(std::string *error, bool coalesceHistory) {
   if (!m_active || !m_raw || m_model.m_raw != m_raw || m_raw->size() != m_before.size()) {
     if (error) {
       *error = "Cannot commit transaction: backing data changed.";
     }
     return false;
+  }
+  if (!coalesceHistory) {
+    m_model.m_ir.reset();
+    m_active = false;
+    return true;
   }
   const bool changed = m_model.captureRawSnapshot() != m_before;
   // Primitive edits may have filled or truncated the bounded history. Restore

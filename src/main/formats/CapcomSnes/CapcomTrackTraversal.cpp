@@ -1,6 +1,7 @@
 #include "CapcomTrackTraversal.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "LogManager.h"
@@ -301,7 +302,8 @@ bool CapcomTrackTraversal::Traverse(RawFile *raw,
   bool inRepeatLoop = false;
   uint32_t currentLoopSourceOffset = 0;
   std::unordered_set<uint32_t> visitedGotoTargets;
-  std::unordered_set<std::string> visitedStates;
+  std::unordered_map<std::string, unsigned> visitedStates;
+  unsigned timedEvents = 0;
 
   int parseCount = 0;
   while (raw->isValidOffset(curOffset) && parseCount++ < kMaxParseEvents) {
@@ -319,7 +321,14 @@ bool CapcomTrackTraversal::Traverse(RawFile *raw,
       state.push_back(static_cast<char>(globalTranspose));
       state.push_back(static_cast<char>(program));
       state.push_back(programChangeOffset != 0 ? 1 : 0);
-      if (!visitedStates.insert(state).second) {
+      const auto visited = visitedStates.emplace(state, timedEvents);
+      if (!visited.second) {
+        if (visited.first->second == timedEvents) {
+          if (error) {
+            *error = "Control flow contains a cycle without a note or rest.";
+          }
+          return false;
+        }
         return true;
       }
     }
@@ -347,6 +356,7 @@ bool CapcomTrackTraversal::Traverse(RawFile *raw,
     switch (cmd.type) {
       case CapcomCmdType::Note:
       case CapcomCmdType::Rest: {
+        ++timedEvents;
         const bool dotted = IsDotted(noteAttributes);
         const bool triplet = IsTriplet(noteAttributes);
         const bool slurred = IsSlurred(noteAttributes);

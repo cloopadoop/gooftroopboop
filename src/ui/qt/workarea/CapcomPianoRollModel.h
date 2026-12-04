@@ -131,7 +131,8 @@ class CapcomPianoRollModel : public QObject {
                         uint32_t *out_tick = nullptr,
                         uint32_t *out_duration_diff = nullptr,
                         std::string *error = nullptr,
-                        const CapcomNoteEvent *sourceNote = nullptr);
+                        const CapcomNoteEvent *sourceNote = nullptr,
+                        bool preserveAutomation = false);
 
   // Append a note past the end of a track's events, filling the gap with
   // rests. This is the only way to put notes on a still-empty track, where
@@ -215,7 +216,11 @@ class CapcomPianoRollModel : public QObject {
                                   const CapcomNoteEvent *sourceNote, std::vector<CapcomCmdIR> &commands);
   bool replaceTimedEvent(int trackIndex, uint32_t offset,
                          const std::vector<CapcomCmdIR> &commands, std::string *error,
-                         int replaceCount = 1);
+                         int replaceCount = 1, bool allowTimingControls = false, bool preserveOctave = false,
+                         bool preserveVoiceControls = false);
+  bool insertAcrossOctaveRests(int trackIndex, size_t firstNote, uint32_t tick, int midiKey,
+                              uint32_t length, std::string *error, const CapcomNoteEvent *sourceNote,
+                              bool preserveAutomation);
   bool parseTrack(int trackIndex, uint32_t trackOffset, CapcomTrackData &outTrack);
   static uint32_t lengthFromIndex(uint8_t lenIndex, bool dotted, bool triplet);
   static uint32_t durationFromLength(uint32_t len, uint8_t durationRate, bool slurred);
@@ -280,7 +285,9 @@ class CapcomPianoRollModel::EditTransaction {
   ~EditTransaction();
   EditTransaction(const EditTransaction &) = delete;
   EditTransaction &operator=(const EditTransaction &) = delete;
-  bool commit(std::string *error = nullptr);
+  // Validation-only outer guards preserve the inner operation's undo/redo
+  // history by passing false; compound editing uses the default coalescing.
+  bool commit(std::string *error = nullptr, bool coalesceHistory = true);
   bool rollback(std::string *error = nullptr);
 
  private:

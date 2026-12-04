@@ -17,7 +17,13 @@ export interface Track {
   songLoop?: { tick: number; destTick: number };
 }
 export interface Program { program: number; name: string; }
+export type CompatibilityPolicy = { mode: "stock" } | {
+  mode: "early-capcom-v1"; sourceProfile: "final-fight" | "un-squadron";
+  headerVolume: number; channelMode: "stereo" | "mono";
+};
 export interface SongState {
+  compatibility?: CompatibilityPolicy;
+  compatibilityReservation?: boolean;
   source: string; writable: boolean; canUndo: boolean; canRedo: boolean;
   programs: Program[]; budget?: { used: number; total: number }; tracks: Track[];
   tempoBpm?: number; ppqn?: number;
@@ -42,6 +48,7 @@ export interface Engine {
   onEngineRestart: ((cmd: string) => Promise<void>) | null;
   listRomSongs(path: string): Promise<RomSlot[]>;
   wavUrl(path: string): string;
+  releaseAudio(url: string): Promise<void>;
   openDialog(filters?: { name: string; extensions: string[] }[]): Promise<string | null>;
   saveDialog(filters?: { name: string; extensions: string[] }[], defaultName?: string): Promise<string | null>;
 }
@@ -76,6 +83,7 @@ export class TauriEngine implements Engine {
   // song commands fail with this plain explanation until a song is loaded,
   // instead of the fresh engine's bare "no song open".
   private songLost: string | null = null;
+  private audioFiles = new Map<string, string>();
 
   async open(path: string): Promise<SongState> {
     // Empty path = engine opens its bundled default soundbank song.
@@ -118,10 +126,20 @@ export class TauriEngine implements Engine {
     if (LOADS_SONG.has(cmd) && resp?.ok) this.songLost = null;
     return resp;
   }
-  // Cache-bust: render outputs reuse the same temp filename, and the webview
-  // caches asset URLs — without the query param every preview replays stale audio.
+  // Each current-engine render has a unique path. Keep a defensive cache nonce
+  // and retain the exact engine path until the consumer finishes decoding.
   private fileUrl(path: string): string {
-    return tauri.core.convertFileSrc(path) + "?v=" + Date.now();
+    const url = tauri.core.convertFileSrc(path) + "?v=" + Date.now();
+    this.audioFiles.set(url, path);
+    return url;
+  }
+  async releaseAudio(url: string): Promise<void> {
+    const path = this.audioFiles.get(url);
+    if (!path) throw new Error("Audio URL is not owned by this client");
+    // Cleanup must not reload a song or retry against a replacement engine.
+    const resp = await invoke({cmd: "releaseRender", path});
+    if (!resp.ok) throw new Error(resp.error || "Audio cleanup failed");
+    this.audioFiles.delete(url);
   }
   async render(seconds: number, mute: number[]): Promise<string | null> {
     const resp = await this.call("render", { seconds, mute });
@@ -182,6 +200,7 @@ export class StaticEngine implements Engine {
   async request(): Promise<Record<string, unknown>> { throw new Error("not available in preview"); }
   async listRomSongs(): Promise<RomSlot[]> { return []; }
   wavUrl(path: string): string { return path; }
+  async releaseAudio(_url: string): Promise<void> { }
   async openDialog(): Promise<string | null> { return null; }
   async saveDialog(): Promise<string | null> { return null; }
 }

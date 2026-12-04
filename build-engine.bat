@@ -1,5 +1,5 @@
 @echo off
-rem Build the Tauri sidecar gtb-engine and its driver-profile test (Release).
+rem Build the Tauri sidecar and required driver-profile/model tests (Release).
 rem Log: build-engine.log
 setlocal
 cd /d "%~dp0"
@@ -10,7 +10,7 @@ if errorlevel 1 (
   exit /b 1
 )
 echo [build-engine] Building gtb-engine (Release)...
-"%CMAKE_EXE%" --build --preset win-x64-release --target gtb-engine gtb-driver-profile-test >> build-engine.log 2>&1
+"%CMAKE_EXE%" --build --preset win-x64-release --target gtb-engine gtb-driver-profile-test gtb-model-test gtb-compatibility-policy-test gtb-early-driver-patch-test >> build-engine.log 2>&1
 if errorlevel 1 (
   echo [build-engine] BUILD FAILED - see build-engine.log
   exit /b 1

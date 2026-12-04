@@ -112,7 +112,8 @@ class CapcomSnesWriter {
   bool writeHeader();
   
   void emitRest(uint32_t ticks, TrackState& state, std::vector<uint8_t>& out);
-  void emitNote(uint8_t key, uint32_t ticks, TrackState& state, std::vector<uint8_t>& out);
+  void emitNote(uint8_t key, uint32_t ticks, uint32_t noteOffset, uint32_t noteDuration,
+                TrackState& state, std::vector<uint8_t>& out);
   uint8_t getLengthIndex(uint32_t ticks, bool& useDotted, bool& useTriplet);
   uint8_t tempoToBPM(uint16_t tempo);
   uint16_t BPMToTempo(double bpm);

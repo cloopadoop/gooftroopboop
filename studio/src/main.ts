@@ -116,11 +116,13 @@ function discardGhosts(batch: GhostNote[]) {
 // problem optimize can't touch — surface the real reason and drop the note
 // rather than parking a ghost that Legalize can only delete.
 function isBudgetFailure(reason: string): boolean {
-  return /budget|bytes are allocated|no room|exceeds/i.test(reason);
+  return /byte budget|bytes are allocated|no room in (?:the )?(?:byte budget|ARAM)|exceeds the ARAM song window/i.test(reason);
 }
 
 // Rephrase the engine's raw guard text into something that says what to do.
 function explainPlacement(reason: string): string {
+  if (/length exceeds the available rest/i.test(reason))
+    return "The available rest is split or too short for this note. Shorten the note or edit the intervening timing/settings first.";
   if (/append after a looping track/i.test(reason))
     return "Can't extend a looping song by drawing past its end — the track loops back here. Add notes inside the song, or remove the loop first.";
   if (/still sounding|start of a note|inside tied/i.test(reason))
@@ -128,6 +130,14 @@ function explainPlacement(reason: string): string {
   if (/represented with the current octave|not representable/i.test(reason))
     return "That pitch/position can't be represented in this spot's timing or octave.";
   return reason;
+}
+
+function ghostRejectionSummary(notes: GhostNote[]): string {
+  if (notes.every((note) => isBudgetFailure(note.reason))) {
+    return `${notes.length} note(s) still don't fit the song's byte budget.`;
+  }
+  const reasons = [...new Set(notes.map((note) => explainPlacement(note.reason)))].slice(0, 3);
+  return `${notes.length} note(s) still cannot be placed. ${reasons.join(" ")}`;
 }
 
 function addNoteFailed(g: GhostNote) {
@@ -174,7 +184,11 @@ async function retryGhosts(): Promise<number> {
       setSongState(r.state as SongState);
       placed++;
       editsSinceDiscard++; markDirty();
-    } catch { remaining.push(g); }
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : "Placement failed.";
+      remaining.push({ ...g, reason });
+      if (reason !== g.reason) markDirty();
+    }
   }
   ghosts = remaining;
   roll.setGhosts(ghosts);
@@ -201,7 +215,7 @@ async function legalize() {
     if (placed > 0) parts.push(`placed ${placed} ghost note${placed > 1 ? "s" : ""}`);
 
     invalidateRender(); render();
-    if (ghosts.length && confirm(`${ghosts.length} note(s) still don't fit the song's byte budget. Discard them? (Ctrl+Z restores)`)) {
+    if (ghosts.length && confirm(`${ghostRejectionSummary(ghosts)} Discard them? (Ctrl+Z restores)`)) {
       discardGhosts(ghosts);
       ghosts = [];
       roll.setGhosts(ghosts);
@@ -250,11 +264,13 @@ const soloed = new Set<number>();   // soloed in playback (mutes everything else
 let selected: NoteRef | null = null;
 let renderDirty = true;             // song changed since last audio render
 let renderGen = 0;                  // bumped on every change; a render only cleans its own generation
+let playbackGen = 0;
+let playbackPending = false;
 let addMode = false;
 
 // Every song/mix change goes through here so an in-flight render can tell it
 // is stale (see ensureRendered).
-function invalidateRender() { renderDirty = true; renderGen++; }
+function invalidateRender() { renderDirty = true; renderGen++; cancelPendingPlayback(); }
 
 const $ = (id: string) => document.getElementById(id)!;
 
@@ -338,6 +354,11 @@ const roll = new PianoRoll($("roll") as HTMLCanvasElement, {
     if (track !== activeTrack) { activeTrack = track; render(); }
     else renderInspector();
   },
+  onGroupSelect() {
+    const refs = roll.getSelectedRefs();
+    if (refs.length === 1) { selected = refs[0]; lostSelection = null; }
+    renderInspector();
+  },
   async onAddNote(track, tick, pitch, len) {
     if (engine.readOnly) return;
     // Placing past the song's loop point is ambiguous: should the note join the
@@ -419,8 +440,9 @@ const roll = new PianoRoll($("roll") as HTMLCanvasElement, {
     lastDragPreview = now;
     const tr = state?.tracks.find((t) => t.index === track);
     const program = tr?.notes.find((n) => !n.rest)?.program ?? 1;
+    const generation = audio.beginPreview();
     engine.request("previewKey", { pitch, program })
-      .then((resp) => audio.preview(engine.wavUrl(resp.wav as string)))
+      .then((resp) => consumeRenderedAudio(engine.wavUrl(resp.wav as string), url => audio.preview(url, generation)))
       .catch(() => { /* best-effort */ });
   },
   async onLoopResize(track, loop, startTick, endTick, count) {
@@ -476,22 +498,30 @@ const roll = new PianoRoll($("roll") as HTMLCanvasElement, {
     const sounding = tr?.notes.filter((n) => !n.rest && n.tick <= playheadTick).pop()
       ?? tr?.notes.find((n) => !n.rest);
     const program = sounding?.program ?? 1;
+    const generation = audio.beginPreview();
     try {
       const resp = await engine.request("previewKey", { pitch, program });
-      audio.preview(engine.wavUrl(resp.wav as string));
+      await consumeRenderedAudio(engine.wavUrl(resp.wav as string), url => audio.preview(url, generation));
     } catch (e) { status("Key preview failed: " + (e as Error).message); }
   },
 });
 
 async function boot() {
   try {
+    const fonts = await document.fonts.load('13px "GTB Mono"');
+    if (!fonts.length) throw new Error("Bundled font unavailable");
     state = await engine.open("");
     songSource = { cmd: "open", params: { path: "" } };
     activeTrack = state.tracks.find((t) => t.noteCount > 0)?.index ?? 0;
     render();
     status(engine.readOnly ? "Preview mode (read-only) — launch the app for editing & playback" : "Ready");
   } catch (e) {
-    $("song-title").textContent = "Failed to load: " + (e as Error).message;
+    if ((e as Error).message === "cannot open file") {
+      $("song-title").textContent = "No soundbank loaded";
+      status("Supply your own compatible soundbank.spc in bin/, or set GTB_SOUNDBANK, then restart. Open can still inspect an SPC.");
+    } else {
+      $("song-title").textContent = "Failed to load: " + (e as Error).message;
+    }
   }
   wireGlobal();
 }
@@ -566,13 +596,67 @@ function renderChannels() {
       }
       render();
     });
+    // right-click: jump to this track's "every note" instrument picker
+    div.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      activeTrack = tr.index; selected = null; lostSelection = null;
+      roll.clearSelection();
+      render();
+      const pick = document.getElementById("track-all-prog") as HTMLSelectElement | null;
+      if (!pick || pick.disabled) return;
+      pick.scrollIntoView({ block: "nearest" });
+      pick.focus();
+      try { pick.showPicker(); } catch { /* not supported or not allowed: focus is enough */ }
+    });
     el.appendChild(div);
+  }
+}
+
+// Refs of the playable notes among `refs` (rests and loop repeats carry no
+// instrument of their own).
+function instrumentTargets(refs: NoteRef[]): { refs: NoteRef[]; programs: Set<number> } {
+  const out: NoteRef[] = [];
+  const programs = new Set<number>();
+  for (const r of refs) {
+    const n = state?.tracks.find((t) => t.index === r.track)?.notes.find((x) => x.i === r.note);
+    if (n && !n.rest && !n.loopRepeat) { out.push(r); programs.add(n.program); }
+  }
+  return { refs: out, programs };
+}
+
+function programOptions(current: number | null, placeholder?: string): string {
+  const head = placeholder ? `<option value="" selected disabled>${escapeHtml(placeholder)}</option>` : "";
+  return head + state!.programs
+    .map((p) => `<option value="${p.program}" ${p.program === current ? "selected" : ""}>${p.program}: ${escapeHtml(p.name)}</option>`)
+    .join("");
+}
+
+async function applyInstrument(refs: NoteRef[], program: number) {
+  const name = state?.programs.find((p) => p.program === program)?.name ?? `program ${program}`;
+  if (await edit("setInstrument", { notes: refs, program }, (k) => ({ ...k, program }))) {
+    status(`Applied ${name} to ${refs.length} note${refs.length > 1 ? "s" : ""}`);
   }
 }
 
 function renderInspector() {
   const el = $("inspector");
   const trackPanel = trackPanelHtml();
+  const group = state ? roll.getSelectedRefs() : [];
+  if (group.length > 1) {
+    const { refs, programs } = instrumentTargets(group);
+    const ro = engine.readOnly || !refs.length ? "disabled" : "";
+    const mixed = programs.size !== 1;
+    el.innerHTML = `
+      <h2>${refs.length} note${refs.length === 1 ? "" : "s"} selected</h2>
+      <div class="field"><label>Instrument${mixed && refs.length ? " (mixed)" : ""}</label>
+        <select id="in-group-prog" ${ro}>${programOptions(mixed ? null : [...programs][0], mixed ? "Set all to…" : undefined)}</select></div>` + trackPanel;
+    wireTrackPanel();
+    document.getElementById("in-group-prog")?.addEventListener("change", (ev) => {
+      const v = (ev.target as HTMLSelectElement).value;
+      if (v !== "") applyInstrument(refs, +v);
+    });
+    return;
+  }
   if (!selected || !state) {
     el.innerHTML = '<div class="inspector-empty">Select a note to edit</div>' + trackPanel;
     wireTrackPanel();
@@ -647,7 +731,14 @@ function trackPanelHtml(): string {
     `<div class="evt-row"><span class="evt-desc">ticks ${l.destTick} – ${l.tick}, repeats</span>
      <input type="number" class="evt-count" data-loop-count="${l.i}" min="1" max="255" value="${l.count}" title="Repeat count" ${ro}>
      <button class="mini danger" data-del-loop="${l.i}" title="Remove this loop" ${ro}>✕</button></div>`).join("");
+  const trackNotes = instrumentTargets(tr.notes.map((n) => ({ track: tr.index, note: n.i })));
+  const allRo = ro || !trackNotes.refs.length ? "disabled" : "";
   return `
+    <h2 style="margin-top:18px">Track ${activeTrack + 1} instrument</h2>
+    <div class="field"><label>Every note on this track</label>
+      <select id="track-all-prog" title="Set the instrument of every note on this track (undoable)" ${allRo}>${programOptions(
+        trackNotes.programs.size === 1 ? [...trackNotes.programs][0] : null,
+        trackNotes.programs.size === 1 ? undefined : trackNotes.refs.length ? "Set all to… (mixed now)" : "no notes")}</select></div>
     <h2 style="margin-top:18px">Track ${activeTrack + 1} settings</h2>
     <div class="evt-list">${settings || '<div class="evt-empty">none</div>'}</div>
     <div class="add-row">
@@ -669,6 +760,12 @@ function trackPanelHtml(): string {
 function wireTrackPanel() {
   if (engine.readOnly || !state) return;
   const el = $("inspector");
+  document.getElementById("track-all-prog")?.addEventListener("change", (ev) => {
+    const v = (ev.target as HTMLSelectElement).value;
+    const tr = state?.tracks.find((t) => t.index === activeTrack);
+    if (v === "" || !tr) return;
+    applyInstrument(instrumentTargets(tr.notes.map((n) => ({ track: tr.index, note: n.i }))).refs, +v);
+  });
   el.querySelectorAll("[data-del-setting]").forEach((b) =>
     b.addEventListener("click", () => edit("removeSetting", { track: activeTrack, setting: +b.getAttribute("data-del-setting")! })));
   // editable setting values (tempo/lfo/echo/volume/...)
@@ -757,13 +854,28 @@ function songLoopTicks(): { start: number; end: number } | null {
   return tickToSec(lEnd) <= 120 ? { start: lStart, end: lEnd } : null;
 }
 
-async function ensureRendered(): Promise<boolean> {
+function cancelPendingPlayback() {
+  ++playbackGen;
+  playbackPending = false;
+  audio.cancelLoad();
+}
+
+function stopPlayback() {
+  cancelPendingPlayback();
+  audio.stop();
+  ($("btn-play") as HTMLButtonElement).textContent = "▶";
+  roll.setPlayhead(-1);
+}
+
+async function ensureRendered(request = playbackGen): Promise<boolean> {
   if (!engine.canPlay) return false;
   if (!renderDirty && audio.duration > 0) return true;
   status("Rendering audio…");
   // An edit that lands while this render runs bumps renderGen; the song then
   // stays dirty so the next play renders again instead of replaying stale audio.
   const gen = renderGen;
+  const loadGeneration = audio.beginLoad();
+  const current = () => request === playbackGen && gen === renderGen && audio.isLoadCurrent(loadGeneration);
   // render the whole song, and at least through the end of the song loop so
   // loop playback has real audio to cycle over
   const lp = songLoopTicks();
@@ -771,28 +883,50 @@ async function ensureRendered(): Promise<boolean> {
   const seconds = Math.min(MAX_RENDER_SEC, Math.max(45, songSeconds(), lp ? Math.ceil(loopEnd) + 2 : 0));
   try {
     const url = await engine.render(seconds, muteMask());
-    if (!url) { status("Render failed"); return false; }
-    await audio.load(url);
+    if (!url) { if (current()) status("Render failed"); return false; }
+    await consumeRenderedAudio(url, async value => {
+      if (current()) await audio.load(value, loadGeneration);
+    });
   } catch (e) {
-    status("Render failed: " + (e as Error).message);
+    if (current()) status("Render failed: " + (e as Error).message);
     return false;
   }
+  if (!current()) return false;
   audio.setLoopPoints(loopStart, loopEnd);
-  if (gen === renderGen) renderDirty = false;
+  renderDirty = false;
   status("Ready");
   return true;
 }
 
 async function startPlayback(fromSec = 0) {
-  if (!(await ensureRendered())) return;
-  audio.play(fromSec);
-  ($("btn-play") as HTMLButtonElement).textContent = "⏸";
+  const request = ++playbackGen;
+  playbackPending = true;
+  try {
+    if (!(await ensureRendered(request)) || request !== playbackGen) return;
+    audio.play(fromSec);
+    ($("btn-play") as HTMLButtonElement).textContent = "⏸";
+  } finally {
+    if (request === playbackGen) playbackPending = false;
+  }
 }
 
 async function previewNote(track: number, note: number) {
   if (!engine.canPlay) return;
-  const url = await engine.renderNote(track, note);
-  if (url) audio.preview(url);
+  const generation = audio.beginPreview();
+  try {
+    const url = await engine.renderNote(track, note);
+    if (url) await consumeRenderedAudio(url, value => audio.preview(value, generation));
+  } catch (e) {
+    status("Note preview failed: " + (e as Error).message);
+  }
+}
+
+async function consumeRenderedAudio(url: string, consume: (value: string) => Promise<void>) {
+  try {
+    await consume(url);
+  } finally {
+    await engine.releaseAudio(url);
+  }
 }
 
 audio.onTick = (t) => {
@@ -809,6 +943,8 @@ audio.onEnded = () => {
 };
 
 function togglePlay() {
+  if (playbackPending && !audio.isPlaying) { stopPlayback(); return; }
+  if (playbackPending) cancelPendingPlayback();
   if (audio.isPlaying) {
     audio.pause();
     ($("btn-play") as HTMLButtonElement).textContent = "▶";
@@ -846,7 +982,7 @@ function wireGlobal() {
   $("btn-undo").addEventListener("click", () => edit("undo", {}));
   $("btn-redo").addEventListener("click", () => edit("redo", {}));
   $("btn-play").addEventListener("click", togglePlay);
-  $("btn-stop").addEventListener("click", () => { audio.stop(); ($("btn-play") as HTMLButtonElement).textContent = "▶"; roll.setPlayhead(-1); });
+  $("btn-stop").addEventListener("click", stopPlayback);
   $("btn-loop").addEventListener("click", () => {
     const on = !$("btn-loop").classList.contains("on");
     $("btn-loop").classList.toggle("on", on);
@@ -887,6 +1023,7 @@ function wireGlobal() {
         if (act === "open") openSong();
         else if (act === "save") saveAs();
         else if (act === "new") newSong();
+        else if (act === "compatibility") compatibilityDialog();
         else if (act === "quit") quitApp();
       }));
     menu.querySelectorAll("[data-imp]").forEach((b) =>
@@ -1120,9 +1257,78 @@ const FILTERS: Record<string, { name: string; extensions: string[] }[]> = {
 
 // Conversion options for foreign MIDIs (ignored when the file carries our
 // lossless GTB1 blob). Program maps: "5:8, 30:5" style.
-// Sparkle-button dialog: pick which cleanups to run. Compaction is safe
-// (byte-identical render, verified). Track-merge moves notes between channels,
-// so it is off by default.
+// Per-song compatibility requires an explicit selection and engine validation.
+function compatibilityDialog(): void {
+  if (!state || engine.readOnly) {
+    status("Open an editable song first.");
+    return;
+  }
+  const policy = state.compatibility ?? { mode: "stock" as const };
+  const back = $("modal-back"), modal = $("modal");
+  modal.innerHTML = `<h3>Sound compatibility</h3>
+    <div class="modal-sub">Choose the source format explicitly. Early Capcom mode changes playback and SPC/audio exports, enables optional ROM driver patching and reserves song memory. ROM patching requires the recognized Goof Troop sound bank. Keep an original backup, check the instrument mapping and audition your song.</div>
+    <form id="compat-form">
+      <div class="field"><label for="compat-mode">Driver mode</label>
+        <select id="compat-mode"><option value="stock">Original Goof Troop driver</option><option value="early-capcom-v1">Early Capcom compatibility patch (experimental)</option></select></div>
+      <div id="compat-early">
+        <div class="field"><label for="compat-source">Source game</label><select id="compat-source" required>
+          <option value="">Choose source game…</option><option value="final-fight">Final Fight</option><option value="un-squadron">U.N. Squadron</option></select></div>
+        <div class="field"><label for="compat-volume">Source bank header volume (0–255)</label>
+          <input id="compat-volume" type="number" min="0" max="255" step="1" required></div>
+        <div class="field"><label for="compat-channel">Channel mode</label><select id="compat-channel">
+          <option value="stereo">Stereo</option><option value="mono">Mono</option></select></div>
+      </div>
+      <div id="compat-error" role="alert"></div>
+      <div class="row-btns"><button id="compat-apply" type="submit">Apply</button><button id="compat-cancel" type="button">Cancel</button></div>
+    </form>`;
+  const mode = $("compat-mode") as HTMLSelectElement;
+  const source = $("compat-source") as HTMLSelectElement;
+  const volume = $("compat-volume") as HTMLInputElement;
+  const channel = $("compat-channel") as HTMLSelectElement;
+  mode.value = policy.mode;
+  if (policy.mode === "early-capcom-v1") {
+    source.value = policy.sourceProfile;
+    volume.value = String(policy.headerVolume);
+    channel.value = policy.channelMode;
+  }
+  const update = () => {
+    const early = mode.value === "early-capcom-v1";
+    $("compat-early").hidden = !early;
+    for (const field of [source, volume, channel]) field.disabled = !early;
+  };
+  mode.addEventListener("change", update);
+  source.addEventListener("change", () => {
+    if (!volume.value && source.value) volume.value = source.value === "final-fight" ? "88" : "120";
+  });
+  $("compat-cancel").addEventListener("click", () => back.classList.remove("show"));
+  $("compat-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!(event.currentTarget as HTMLFormElement).reportValidity()) return;
+    const next = mode.value === "stock" ? { mode: "stock" } : {
+      mode: "early-capcom-v1", sourceProfile: source.value,
+      headerVolume: Number(volume.value), channelMode: channel.value,
+    };
+    const apply = $("compat-apply") as HTMLButtonElement;
+    const cancel = $("compat-cancel") as HTMLButtonElement;
+    apply.disabled = cancel.disabled = true;
+    try {
+      const response = await engine.request("setCompatibility", { compatibility: next });
+      setSongState(response.state as SongState);
+      audio.stop(); invalidateRender(); markDirty(); render();
+      back.classList.remove("show");
+      status(next.mode === "stock" ? "Original sound driver selected." : "Early Capcom compatibility selected. Save the session to keep this choice.");
+    } catch (error) {
+      $("compat-error").textContent = (error as Error).message;
+    } finally {
+      apply.disabled = cancel.disabled = false;
+    }
+  });
+  update();
+  back.classList.add("show");
+}
+
+// Compaction preserves playback; merging moves notes between channels and
+// therefore stays off by default.
 function optimizeDialog(): Promise<{ compact: boolean; merge: boolean } | null> {
   return new Promise((resolve) => {
     const back = $("modal-back"), modal = $("modal");

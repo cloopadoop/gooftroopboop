@@ -3,7 +3,8 @@ import unittest
 import os
 import subprocess
 import sys
-from process_ownership import identity, observe, surviving, require_same_identity
+import threading
+from process_ownership import identity, observe, surviving, require_same_identity, StartupConsoleMonitor
 
 
 def row(pid, created, parent=0, path=r'C:\test\app.exe'):
@@ -11,6 +12,89 @@ def row(pid, created, parent=0, path=r'C:\test\app.exe'):
 
 
 class OwnershipTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Win32 inventory launch policy')
+    def test_inventory_launch_is_hidden_and_checked(self):
+        from unittest.mock import patch
+        from native_windows import processes
+        fixture = '[{"ProcessId":10,"ParentProcessId":0,"CreationTime":100,"ExecutablePath":"app.exe"}]'
+        with patch('native_windows.subprocess.run', return_value=subprocess.CompletedProcess(
+                ['powershell'], 0, stdout=fixture)) as run:
+            self.assertEqual(processes()[0]['ProcessId'], 10)
+            self.assertEqual(run.call_args.kwargs['creationflags'], subprocess.CREATE_NO_WINDOW)
+            self.assertTrue(run.call_args.kwargs['capture_output'])
+            self.assertTrue(run.call_args.kwargs['check'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Win32 inventory rejection policy')
+    def test_inventory_error_does_not_become_empty_success(self):
+        from unittest.mock import patch
+        from native_windows import processes
+        with patch('native_windows.subprocess.run', side_effect=subprocess.CalledProcessError(1, ['powershell'])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                processes()
+        with patch('native_windows.subprocess.run', return_value=subprocess.CompletedProcess(
+                ['powershell'], 0, stdout='not-json')):
+            with self.assertRaises(ValueError):
+                processes()
+
+    @unittest.skipUnless(os.name == 'nt', 'Win32 DPI query controls')
+    def test_dpi_query_rejects_invalid_target_and_context(self):
+        import ctypes
+        from ctypes import wintypes
+        from unittest.mock import patch
+        from native_windows import USER, window_dpi
+        with self.assertRaises(RuntimeError):
+            window_dpi(0, 10)
+        with patch.object(USER, 'IsWindow', return_value=True), \
+                patch.object(USER, 'GetWindowThreadProcessId', return_value=0):
+            with self.assertRaises(RuntimeError):
+                window_dpi(123, 10)
+        def owner(_hwnd, pointer):
+            ctypes.cast(pointer, ctypes.POINTER(wintypes.DWORD)).contents.value = 10
+            return 1
+        with patch.object(USER, 'IsWindow', return_value=True), \
+                patch.object(USER, 'GetWindowThreadProcessId', side_effect=owner), \
+                patch.object(USER, 'GetWindowDpiAwarenessContext', return_value=None):
+            with self.assertRaises(RuntimeError):
+                window_dpi(123, 10)
+        for awareness, dpi in ((-1, 144), (2, 0)):
+            with self.subTest(awareness=awareness, dpi=dpi), \
+                    patch.object(USER, 'IsWindow', return_value=True), \
+                    patch.object(USER, 'GetWindowThreadProcessId', side_effect=owner), \
+                    patch.object(USER, 'GetWindowDpiAwarenessContext', return_value=123), \
+                    patch.object(USER, 'GetAwarenessFromDpiAwarenessContext', return_value=awareness), \
+                    patch.object(USER, 'GetDpiForWindow', return_value=dpi):
+                with self.assertRaises(RuntimeError):
+                    window_dpi(123, 10)
+
+    def test_startup_monitor_retains_transient_window(self):
+        observed = threading.Event()
+        sequence = iter(({10}, {10, 20}, {10}))
+        def query():
+            value = next(sequence, {10})
+            if value == {10, 20}:
+                observed.set()
+            return value
+        monitor = StartupConsoleMonitor(query, {10}, interval=.001).start()
+        try:
+            self.assertTrue(observed.wait(2))
+        finally:
+            report = monitor.finish()
+        self.assertTrue(report['verified'])
+        self.assertEqual(report['newWebViewConsoleWindows'], 1)
+        self.assertNotIn('windows', report)
+
+    def test_startup_monitor_fails_closed(self):
+        failed = threading.Event()
+        def query():
+            failed.set()
+            raise RuntimeError('synthetic-query-failure')
+        monitor = StartupConsoleMonitor(query, set()).start()
+        try:
+            self.assertTrue(failed.wait(2))
+        finally:
+            report = monitor.finish()
+        self.assertFalse(report['verified'])
+
     def test_valid_descendants(self):
         root, child, grandchild = row(10, 100), row(20, 101, 10), row(30, 102, 20)
         self.assertEqual(surviving([root, child, grandchild], observe([grandchild, child, root], {identity(root)})),
@@ -62,7 +146,8 @@ class OwnershipTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Win32 process-handle control')
     def test_owned_disposable_process_handle(self):
         from native_windows import processes, terminate_verified
-        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'],
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
         try:
             matches = [p for p in processes() if p['ProcessId'] == child.pid]
             self.assertEqual(len(matches), 1)

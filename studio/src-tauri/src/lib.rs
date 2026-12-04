@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::State;
+use tauri::{Manager, State};
 
 // Prefix of every error after which the sidecar was dropped: the next request
 // starts a fresh engine with no song loaded. The frontend keys its crash
@@ -63,6 +63,9 @@ impl Engine {
         }
         let path = Self::engine_path();
         let mut cmd = Command::new(&path);
+        // Temporary audio belongs to this sidecar process. Retained Windows
+        // file handles delete it on release or even a forced process exit.
+        cmd.env("GTB_RENDER_LIFETIME", "process");
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         // gtb-engine is a console-subsystem exe; without this flag Windows
         // pops a visible console window next to the app.
@@ -181,7 +184,7 @@ mod tests {
     fn persistent_protocol_preserves_json_and_request_order() {
         let mut engine = fixture("echo");
         for n in 0..10 {
-            let request = json!({"cmd":"echo", "n":n, "text":"quote\" newline\n Unicode ♫"});
+            let request = json!({"cmd":"echo", "n":n, "text":"quote\" newline\n Unicode â™«"});
             assert_eq!(engine.request(request.clone()).unwrap(), request);
         }
     }
@@ -255,10 +258,33 @@ async fn engine_request(state: State<'_, SharedEngine>, request: Value) -> Resul
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    // Native automation renders offscreen without taking keyboard focus.
+    // Normal launches use the application's configured window position.
+    if std::env::var("GTB_TEST_BACKGROUND").as_deref() == Ok("1") {
+        for window in &mut context.config_mut().app.windows {
+            window.x = Some(-30000.0);
+            window.y = Some(-30000.0);
+            window.focus = false;
+            window.visible = false;
+        }
+    }
     tauri::Builder::default()
+        .setup(|app| {
+            if std::env::var("GTB_TEST_BACKGROUND").as_deref() == Ok("1") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let position = tauri::PhysicalPosition::new(-30000, -30000);
+                    window.set_position(position)?;
+                    window.show()?;
+                    // Windows may adjust an initial offscreen position on show.
+                    window.set_position(position)?;
+                }
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .manage::<SharedEngine>(Arc::new(Mutex::new(Engine::new())))
         .invoke_handler(tauri::generate_handler![engine_request, quit_app])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Goof Troop Boop");
 }

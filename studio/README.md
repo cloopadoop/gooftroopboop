@@ -1,4 +1,4 @@
-# Goof Troop Studio
+# Goof Troop Boop Studio
 
 ### Track and channel numbers
 
@@ -7,8 +7,15 @@ channel: Track 1 is CH 7, Track 2 is CH 6, through Track 8 being CH 0.
 Existing sessions, selections, mute/solo controls and track colors keep their
 original track numbering. Use CH when comparing a song with its ASM header.
 
-Group moves and loop resizing each use one Undo operation. If any part of a
+Group moves keep each note on its existing channel. Single-note placement can
+choose another free channel. Group moves and loop resizing each use one Undo operation. If any part of a
 group move or loop replacement fails, the entire operation is cancelled.
+
+Releasing a held preview or pressing Stop cancels it even while its audio is
+being generated or decoded. A newer preview replaces an older pending one.
+
+Stop, New and Open also cancel pending song playback. If a song changes during
+rendering, the stale render is discarded; press Play again for the updated song.
 
 Songs loaded from a ROM or session can contain unlisted instrument numbers.
 The channel list warns about these references without silently replacing them.
@@ -23,12 +30,32 @@ tracker, instrument inspector, playback controls, and file conversion menus.
 
 Open a compatible SPC or saved `.gtb` session. Select a track, then add or
 select notes in the piano roll. The inspector changes note and track settings.
+Drag a box around several notes to set all of their instruments at once, or
+right-click a channel to set the instrument of every note on that track.
 Use Ctrl+Z to undo and Ctrl+Shift+Z to redo. Save as `.gtb` to retain editor
 extras such as ghost notes; export SPC for the game-compatible sequence.
 
 The budget meter shows the sequence allocation. Ghost notes represent edits
-that could not fit and must be adjusted before they become part of the song.
+that exceed byte allocation and must be adjusted before becoming part of the song.
+Placement conflicts, such as a note longer than its available rest, are separate
+errors: freeing bytes does not make an overlapping placement valid.
 Use playback, mute, and solo to audition your changes before exporting.
+
+## Sound compatibility
+
+Stock Goof Troop sound behavior is the default. **File → Sound compatibility**
+offers an experimental early-Capcom mode for the supported Final Fight and
+U.N. Squadron profiles. Select the source profile, original header volume and
+mono/stereo mode explicitly; these settings are saved in the `.gtb` session.
+This changes sound-driver behavior, not the instrument mapping. Review imported
+instruments separately and audition both editor playback and the exported ROM.
+
+Early mode reserves memory for its driver extension and limits song data to
+11,232 bytes. A ROM song that already owns this reservation retains that limit
+when switched back to stock behavior, including after session save/reopen.
+Unsupported drivers, soundbanks, commands or memory layouts are rejected.
+Export a new ROM copy and keep your original; do not assume an arbitrary ROM
+hack is compatible merely because its songs can be listed.
 
 ## Repairing extracted ASM
 
@@ -51,8 +78,29 @@ rejected rather than being guessed.
 Install dependencies with `npm ci`. `npm run dev` opens a read-only browser
 preview. The desktop build requires the C++ engine, Qt Core and the VC++
 runtime DLLs in `src-tauri/bin/` (`populate-sidecars.cmd` copies exactly that
-set), plus your own compatible `soundbank.spc`.
+set). Soundbanks are not staged by that helper; select your own compatible
+SPC at runtime through `GTB_SOUNDBANK`. A separate Studio checkout must set
+`GTB_ENGINE_BIN` to the compiled engine directory (including its `Release` CLI).
 Run `npm run tauri build -- --no-bundle` to build the desktop executable.
+
+## Portable distribution
+
+Portable packages and installers do not include a game soundbank. Supply your
+own compatible `soundbank.spc` in the executable's `bin/` directory, or set
+`GTB_SOUNDBANK` to its full path. Keep ROMs, music packs and saved projects
+separate from the application package.
+
+If no bank is supplied, startup explains how to provide one. File > Open can
+still inspect an SPC; New requires a compatible bank template.
+
+`make-portable.cmd` refuses to overwrite an existing `dist-portable/` directory.
+It reads the product license from the parent directory; set `GTB_PRODUCT_LICENSE`
+to an existing license file when using a separate Studio checkout.
+Preserve or remove that directory explicitly before building another package.
+It also requires the product license, bundled font license and
+`package-notices/THIRD-PARTY-NOTICES.txt` before copying package contents.
+Include applicable dependency license texts and notices with that file;
+its presence alone does not establish redistribution rights.
 
 ## Tests
 

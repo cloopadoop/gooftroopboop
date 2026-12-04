@@ -4,6 +4,7 @@ from ctypes import wintypes
 import time
 import json
 import subprocess
+import os
 
 
 def processes():
@@ -11,7 +12,8 @@ def processes():
         "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,"
         "@{Name='CreationTime';Expression={if ($_.CreationDate) {$_.CreationDate.ToFileTimeUtc()} else {0}}}"
         " | ConvertTo-Json -Compress"],
-        capture_output=True, text=True, check=True)
+        capture_output=True, text=True, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     return json.loads(result.stdout)
 
 USER = ctypes.WinDLL("user32", use_last_error=True)
@@ -25,6 +27,35 @@ USER.GetDlgCtrlID.argtypes = [wintypes.HWND]
 USER.IsWindowVisible.argtypes = [wintypes.HWND]
 USER.IsWindow.argtypes = [wintypes.HWND]
 USER.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+USER.GetWindowDpiAwarenessContext.argtypes = [wintypes.HWND]
+USER.GetWindowDpiAwarenessContext.restype = wintypes.HANDLE
+USER.GetAwarenessFromDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+USER.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+USER.AreDpiAwarenessContextsEqual.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+USER.AreDpiAwarenessContextsEqual.restype = wintypes.BOOL
+USER.GetDpiForWindow.argtypes = [wintypes.HWND]
+USER.GetDpiForWindow.restype = wintypes.UINT
+
+
+def window_dpi(hwnd, pid):
+    """Read the test-owned window context; never change process/thread DPI settings."""
+    if not hwnd or type(pid) is not int or pid <= 0 or not USER.IsWindow(hwnd):
+        raise RuntimeError('Invalid DPI query target')
+    owner = wintypes.DWORD()
+    if not USER.GetWindowThreadProcessId(hwnd, ctypes.byref(owner)) or owner.value != pid:
+        raise RuntimeError('DPI query target ownership changed')
+    context = USER.GetWindowDpiAwarenessContext(hwnd)
+    if not context:
+        raise RuntimeError('Window DPI context unavailable')
+    awareness = USER.GetAwarenessFromDpiAwarenessContext(context)
+    dpi = USER.GetDpiForWindow(hwnd)
+    if awareness not in (0, 1, 2) or not dpi:
+        raise RuntimeError('Invalid window DPI observation')
+    owner_after = wintypes.DWORD()
+    if not USER.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_after)) or owner_after.value != pid:
+        raise RuntimeError('DPI query target ownership changed')
+    return dict(awareness=awareness, dpi=dpi,
+                perMonitorV2=bool(USER.AreDpiAwarenessContextsEqual(context, wintypes.HANDLE(-4))))
 
 
 def windows(pid, class_name=None, title_contains=None):
@@ -128,3 +159,19 @@ def terminate_verified(expected):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel.CloseHandle(handle)
+
+
+def window_bounds(hwnd):
+    rect = wintypes.RECT()
+    USER.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    if not USER.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return dict(left=rect.left, top=rect.top, right=rect.right, bottom=rect.bottom)
+
+
+def keep_offscreen(hwnd):
+    USER.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    # Preserve size, stacking and activation; change only this test-owned window.
+    if not USER.SetWindowPos(hwnd, None, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010):
+        raise ctypes.WinError(ctypes.get_last_error())

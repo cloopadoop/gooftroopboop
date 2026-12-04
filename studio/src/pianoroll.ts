@@ -49,6 +49,8 @@ const MAX_PITCH = 108;
 export interface RollCallbacks {
   onTimingFeedback?(message: string): void;
   onSelectNote(track: number, note: number): void;
+  // a marquee sweep finished; read the group with getSelectedRefs()
+  onGroupSelect?(): void;
   onAddNote(track: number, tick: number, pitch: number, len: number): void;
   onMoveNote(track: number, note: number, tick: number, pitch: number): void;
   onMoveNotes(items: { track: number; tick: number; pitch: number }[], dTick: number, dPitch: number): void;
@@ -491,7 +493,9 @@ export class PianoRoll {
       const w = Math.abs(m.x1 - m.x0), h = Math.abs(m.y1 - m.y0);
       if (w < 4 && h < 4) {
         // plain click on empty space: seek
+        const hadGroup = this.multiSel.length > 0;
         this.multiSel = [];
+        if (hadGroup) this.cb.onGroupSelect?.();
         this.cb.onSeek(Math.max(0, this.tickForX(m.x0)), false);
       } else {
         const [lx, hx] = [Math.min(m.x0, m.x1), Math.max(m.x0, m.x1)];
@@ -499,6 +503,7 @@ export class PianoRoll {
         this.multiSel = this.hits
           .filter((t) => t.x + t.w >= lx && t.x <= hx && t.y + t.h >= ly && t.y <= hy)
           .map((t) => ({ track: t.track, note: t.note }));
+        this.cb.onGroupSelect?.();
       }
       this.draw();
       return;
@@ -557,7 +562,7 @@ export class PianoRoll {
     // bar grid + header
     const maxT = this.maxTick();
     ctx.textBaseline = "middle";
-    ctx.font = "11px -apple-system, Segoe UI, sans-serif";
+    ctx.font = "11px 'GTB Mono', monospace";
     for (let t = 0; t <= maxT; t += TICKS_PER_BAR / 4) {
       const x = this.xForTick(t);
       if (x < KEY_W - 1 || x > W) continue;
@@ -601,7 +606,7 @@ export class PianoRoll {
     if (this.state) {
       const tr = this.state.tracks.find((t) => t.index === this.activeTrack);
       if (tr) {
-        ctx.font = "9px -apple-system, Segoe UI, sans-serif";
+        ctx.font = "9px 'GTB Mono', monospace";
         let lastX = -1e9;
         for (let si = 0; si < tr.settings.length; si++) {
           const s = tr.settings[si];
@@ -660,7 +665,7 @@ export class PianoRoll {
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
       ctx.fillStyle = "#fff";
-      ctx.font = "11px sans-serif";
+      ctx.font = "11px 'GTB Mono', monospace";
       ctx.fillText(`${g.len} ticks (requested)`, Math.max(KEY_W + 4, gx), Math.max(this.gridTop() + 12, gy - 4));
     }
 
@@ -679,7 +684,7 @@ export class PianoRoll {
       ctx.setLineDash([]);
       ctx.lineWidth = 1;
       ctx.fillStyle = "#ff5d6c";
-      ctx.font = "9px -apple-system, Segoe UI, sans-serif";
+      ctx.font = "9px 'GTB Mono', monospace";
       ctx.fillText("✕", Math.max(KEY_W, gx) + 2, gy + gh / 2 + 1);
       this.ghostHits.push({ x: gx, y: gy, w: gw, h: gh, i });
     }
@@ -701,7 +706,7 @@ export class PianoRoll {
       ctx.strokeStyle = "#232838";
       ctx.beginPath(); ctx.moveTo(KEY_W, y0 + lh - 0.5); ctx.lineTo(W, y0 + lh - 0.5); ctx.stroke();
       if (!this.lanesOpen[lane.key]) continue;
-      ctx.font = "10px -apple-system, Segoe UI, sans-serif";
+      ctx.font = "10px 'GTB Mono', monospace";
       if (lane.key === "loops") this.drawLoopsLane(W, y0, lh);
       else this.drawSettingLane(W, y0, lh, lane.key);
     }
@@ -846,7 +851,7 @@ export class PianoRoll {
     const ctx = this.ctx;
     ctx.fillStyle = "#0f1116"; ctx.fillRect(0, HEADER_H, KEY_W, H - HEADER_H);
     // lane gutter: per-lane collapse/expand toggles
-    ctx.font = "9px -apple-system, Segoe UI, sans-serif";
+    ctx.font = "9px 'GTB Mono', monospace";
     for (const lane of this.lanes()) {
       const y0 = this.laneTop(lane.key);
       ctx.fillStyle = "#8a93a8";
@@ -858,7 +863,7 @@ export class PianoRoll {
       const black = [1, 3, 6, 8, 10].includes(((p % 12) + 12) % 12);
       ctx.fillStyle = black ? "#191c24" : "#e8ebf2";
       ctx.fillRect(6, y + 0.25, KEY_W - 6, this.semiH - 0.5);
-      if (p % 12 === 0) { ctx.fillStyle = "#5a6376"; ctx.font = "10px -apple-system, Segoe UI, sans-serif"; ctx.fillText("C" + (p / 12 - 1), KEY_W - 22, y + this.semiH / 2); }
+      if (p % 12 === 0) { ctx.fillStyle = "#5a6376"; ctx.font = "10px 'GTB Mono', monospace"; ctx.fillText("C" + (p / 12 - 1), KEY_W - 22, y + this.semiH / 2); }
     }
     ctx.fillStyle = "#0f1116"; ctx.fillRect(0, 0, KEY_W, HEADER_H);
     ctx.strokeStyle = "#2f3542"; ctx.beginPath(); ctx.moveTo(KEY_W, 0); ctx.lineTo(KEY_W, H); ctx.stroke();

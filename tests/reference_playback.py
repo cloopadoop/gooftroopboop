@@ -29,8 +29,8 @@ def pcm(path):
 def compare(reference, test):
     if reference.shape != test.shape or len(test) < 64000:
         raise ValueError("Capture dimensions or duration mismatch")
-    # Fixed, independently expressed player-output filter. Keep raw references.
-    reference = signal.lfilter([0, .25, .5, -.75], [1, -255 / 256], reference, axis=0)
+    # Compare native DSP output directly. Applying a player-side filter here
+    # would conceal an unwanted output-response difference in the editor.
     # One constant start offset, bounded to 1 ms. Never rescale the timeline.
     a = reference[32000:].mean(axis=1)
     b = test[32000:].mean(axis=1)

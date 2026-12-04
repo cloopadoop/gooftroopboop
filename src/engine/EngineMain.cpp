@@ -39,6 +39,10 @@
 
 #include "RawFile.h"
 #include "AsmSourceRepair.h"
+#include "CompatibilityPolicy.h"
+#include "EarlyDriverPreview.h"
+#include "EarlyDriverRomStorage.h"
+#include "RomUpload.h"
 #include "Root.h"
 #include "formats/CapcomSnes/CapcomSnesSeq.h"
 #include "formats/CapcomSnes/CapcomSnesInstr.h"
@@ -46,7 +50,6 @@
 #include "workarea/CapcomPianoRollModel.h"
 
 #include "Snes_Spc.h"
-#include "Spc_Filter.h"
 
 using nlohmann::json;
 
@@ -118,6 +121,8 @@ struct RomContext {
 };
 
 struct Session {
+  CompatibilityPolicy::Config compatibility;
+  bool compatibilityReservation = false;  // Owned ROM keeps this even in stock mode.
   std::vector<uint8_t> originalBytes;
   uint32_t aramFileOffset = 0;  // where the 64KB ARAM lives in originalBytes
   bool isSpc = false;
@@ -226,6 +231,8 @@ json stateJson() {
     return out;
   }
   auto& m = *g_session->model;
+  out["compatibility"] = CompatibilityPolicy::Serialize(g_session->compatibility);
+  out["compatibilityReservation"] = g_session->compatibilityReservation;
   out["source"] = g_session->sourcePath.filename().string();
   out["writable"] = m.canWrite();
   out["canUndo"] = m.canUndo();
@@ -239,6 +246,10 @@ json stateJson() {
 
   uint32_t used = 0, budget = 0;
   if (m.byteUsage(&used, &budget)) {
+    if (g_session->compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1 ||
+        g_session->compatibilityReservation) {
+      budget = std::min(budget, EarlyDriverPatch::CODE_BEGIN - kSongAramBase);
+    }
     out["budget"] = {{"used", used}, {"total", budget}};
   }
 
@@ -292,7 +303,10 @@ json stateJson() {
                          {"tick", n.startTick},
                          {"len", n.deltaTicks},
                          {"dur", n.durationTicks},
-                         {"timingLengths", CapcomPianoRollModel::supportedNoteLengths(n.dotted)},
+                         // A composed tie can consume its initial dot with a
+                         // prefix; it is not limited to one dotted command.
+                         {"timingLengths", CapcomPianoRollModel::supportedNoteLengths(
+                             n.dotted && n.segments.size() <= 1)},
                          {"pitch", n.midiKey},
                          {"rest", n.isRest},
                          {"program", n.program},
@@ -356,6 +370,7 @@ json stateJson() {
 
 bool writeFileAtomically(const std::string& path, const std::vector<uint8_t>& bytes, std::string& err);
 bool currentSeqBytes(std::vector<uint8_t>& image, uint32_t& base, bool& prio, CapcomSeqIR& ir, std::string& err);
+bool currentSpc(std::vector<uint8_t>& out, std::string& err);
 
 // Save the edited ARAM back into the original container and write to `path`.
 bool saveSong(const std::string& path, std::string& err) {
@@ -369,6 +384,13 @@ bool saveSong(const std::string& path, std::string& err) {
   }
   std::vector<uint8_t> outBytes = g_session->originalBytes;
   if (g_session->isSpc) {
+    if (g_session->compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1 ||
+        g_session->compatibilityReservation) {
+      if (!currentSpc(outBytes, err)) {
+        return false;
+      }
+      return writeFileAtomically(path, outBytes, err);
+    }
     for (uint32_t i = 0; i < kAramSize; ++i) {
       outBytes[g_session->aramFileOffset + i] = g_session->raw->readByte(i);
     }
@@ -559,7 +581,9 @@ bool base64Decode(const std::string& in, std::vector<uint8_t>& out) {
   return !out.empty();
 }
 
-// Render an SPC image to a stereo 32kHz WAV. muteMask bits mute DSP voices.
+// Render native DSP output to a stereo 32kHz WAV. muteMask bits mute DSP voices.
+// Keep the same output response as ROM playback: SPC_Filter is a player-side
+// coloration stage, not part of the game's sound driver or DSP echo processing.
 // The snapshot's driver state is mid-song (whatever the dump captured), so we
 // send the driver command 0xFB — "restart current song" in the Capcom
 // protocol (see disassembly CODE_8099E3) — which re-reads the $0D20 header
@@ -568,7 +592,6 @@ bool base64Decode(const std::string& in, std::vector<uint8_t>& out) {
 bool renderSpcWav(const std::vector<uint8_t>& spc, int seconds, int muteMask,
                   std::vector<uint8_t>& wavOut, std::string& err) {
   static Snes_Spc s_spc;
-  static SPC_Filter s_filter;
   if (s_spc.init()) {  // returns error string (non-null) on failure
     err = "spc init failed";
     return false;
@@ -579,7 +602,6 @@ bool renderSpcWav(const std::vector<uint8_t>& spc, int seconds, int muteMask,
   }
   s_spc.clear_echo();
   s_spc.mute_voices(muteMask);
-  s_filter.clear();
   // Restart the song: param on port1, 0xFB command on port0 (SNES-side order).
   s_spc.write_port(0, 1, 0x00);
   s_spc.write_port(0, 3, 0x00);
@@ -595,7 +617,6 @@ bool renderSpcWav(const std::vector<uint8_t>& spc, int seconds, int muteMask,
       err = std::string("play: ") + e;
       return false;
     }
-    s_filter.run(buf.data() + done, chunk);
     done += chunk;
   }
   writeWav(wavOut, buf, rate);
@@ -603,7 +624,7 @@ bool renderSpcWav(const std::vector<uint8_t>& spc, int seconds, int muteMask,
 }
 
 // The current song as a full SPC (original container + edited ARAM patched in).
-bool currentSpc(std::vector<uint8_t>& out, std::string& err) {
+bool currentStockSpc(std::vector<uint8_t>& out, std::string& err) {
   if (!g_session || !g_session->raw) {
     err = "no song";
     return false;
@@ -616,6 +637,59 @@ bool currentSpc(std::vector<uint8_t>& out, std::string& err) {
   for (uint32_t i = 0; i < kAramSize; ++i) {
     out[g_session->aramFileOffset + i] = g_session->raw->readByte(i);
   }
+  return true;
+}
+
+bool currentSpc(std::vector<uint8_t>& out, std::string& err) {
+  std::vector<uint8_t> stock;
+  if (!currentStockSpc(stock, err)) {
+    return false;
+  }
+  if (g_session->compatibility.mode == CompatibilityPolicy::Mode::Stock &&
+      !g_session->compatibilityReservation) {
+    out.swap(stock);
+    return true;
+  }
+  uint32_t used = 0, allocation = 0;
+  if (g_session->model->byteUsage(&used, &allocation) && used > EarlyDriverPatch::CODE_BEGIN - kSongAramBase) {
+    err = "sequence exceeds the ARAM song window reserved for compatibility";
+    return false;
+  }
+  // Structural serialization can leave an unreachable suffix beyond the
+  // compacted image. Reject writes into the reserved region even when a fresh
+  // IR reports a smaller reachable footprint. This is an edit overflow only
+  // if the original document's corresponding reservation was empty.
+  for (uint32_t address = EarlyDriverPatch::CODE_BEGIN; address < EarlyDriverPatch::RESERVATION_END; ++address) {
+    const auto oldByte = g_session->originalBytes[g_session->aramFileOffset + address];
+    const auto newByte = stock[g_session->aramFileOffset + address];
+    if ((oldByte == 0 || oldByte == 255) && newByte != 0 && newByte != 255) {
+      err = "sequence exceeds the ARAM song window reserved for compatibility";
+      return false;
+    }
+  }
+  std::vector<uint8_t> sequence;
+  uint32_t base = 0;
+  bool priority = false;
+  CapcomSeqIR ir;
+  if (!currentSeqBytes(sequence, base, priority, ir, err)) {
+    return false;
+  }
+  if (base != 0x0d20 || priority) {
+    err = "compatibility playback requires a canonical target sequence";
+    return false;
+  }
+  if (sequence.size() > EarlyDriverPatch::CODE_BEGIN - kSongAramBase) {
+    err = "sequence exceeds the ARAM song window reserved for compatibility";
+    return false;
+  }
+  const auto policy = g_session->compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1 ?
+      g_session->compatibility : CompatibilityPolicy::Config{
+          CompatibilityPolicy::Mode::EarlyCapcomV1, CompatibilityPolicy::Source::FinalFight, 88, false};
+  std::vector<uint8_t> checked;
+  if (!EarlyDriverPatch::BuildSpc(stock, sequence, policy, checked, err)) {
+    return false;
+  }
+  out.swap(g_session->compatibility.mode == CompatibilityPolicy::Mode::Stock ? stock : checked);
   return true;
 }
 
@@ -656,6 +730,10 @@ bool previewNoteSpc(int program, uint8_t octave, bool octaveUp, uint8_t duration
     out[off + dataAddr + i] = seq[i];
   }
   out[off + endAddr] = 0x17;
+  if (g_session->compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1) {
+    const auto state = EarlyDriverPatch::InitialState(g_session->compatibility, 0x80);
+    std::copy(state.begin(), state.end(), out.begin() + off + EarlyDriverPatch::STATE_BEGIN);
+  }
   // Kill voices still ringing from the snapshot's dump moment: clear KON and
   // assert KOFF in the SPC image's DSP register block, so the preview note
   // starts from silence instead of over a popping chord.
@@ -666,13 +744,63 @@ bool previewNoteSpc(int program, uint8_t octave, bool octaveUp, uint8_t duration
   return true;
 }
 
-std::filesystem::path renderToTemp(const std::vector<uint8_t>& wav, const char* tag) {
-  // PID-suffixed so two app instances don't clobber each other's renders
-  static const std::string pid = std::to_string(::_getpid());
-  auto p = std::filesystem::temp_directory_path() /
-           (std::string("gtb-render-") + tag + "-" + pid + ".wav");
+#ifdef _WIN32
+std::map<std::string, HANDLE> g_renderFiles;
+#endif
+
+std::filesystem::path renderToTemp(const std::vector<uint8_t>& wav, const char* tag, std::string& err) {
+  // The asset fetch is asynchronous: even within one engine process, a later
+  // preview must never truncate a WAV already handed to the WebView.
+  auto p = operationTempPath((std::string("render-") + tag).c_str(), ".wav");
+  const char* lifetime = std::getenv("GTB_RENDER_LIFETIME");
+  if (lifetime && std::strcmp(lifetime, "process") != 0) {
+    err = "invalid render lifetime policy";
+    return {};
+  }
+#ifdef _WIN32
+  if (lifetime) {
+    // Keep the actual file object alive, not just a pathname. Windows deletes
+    // it when the retained handle closes, including forced sidecar termination.
+    // Readers are allowed; external writes/renames are not.
+    HANDLE file = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+                             FILE_SHARE_READ, nullptr, CREATE_NEW,
+                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+      err = "cannot create owned render file";
+      return {};
+    }
+    size_t offset = 0;
+    while (offset < wav.size()) {
+      DWORD written = 0;
+      const DWORD count = static_cast<DWORD>(std::min<size_t>(wav.size() - offset, 0x7fffffff));
+      if (!WriteFile(file, wav.data() + offset, count, &written, nullptr) || written != count) {
+        CloseHandle(file);
+        err = "cannot write owned render file";
+        return {};
+      }
+      offset += written;
+    }
+    if (!FlushFileBuffers(file)) {
+      CloseHandle(file);
+      err = "cannot flush owned render file";
+      return {};
+    }
+    g_renderFiles.emplace(p.string(), file);
+    return p;
+  }
+#else
+  if (lifetime) {
+    err = "process render lifetime requires Windows";
+    return {};
+  }
+#endif
   std::ofstream o(p, std::ios::binary | std::ios::trunc);
   o.write(reinterpret_cast<const char*>(wav.data()), static_cast<std::streamsize>(wav.size()));
+  o.close();
+  if (!o) {
+    err = "cannot write render file";
+    return {};
+  }
   return p;
 }
 
@@ -721,19 +849,88 @@ int runHidden(const std::string& shellCmd) {
 #endif
 }
 
-// Transcode a WAV file to MP3 via ffmpeg. On Windows, std::system runs through
-// cmd.exe, which needs the whole command wrapped in an extra pair of quotes
-// when both the program and an argument are quoted.
-bool wavToMp3(const std::filesystem::path& wav, const std::filesystem::path& mp3,
+// Stream rendered WAV bytes into ffmpeg stdin, without a temporary input file
+// or command shell. The explicit destination remains a caller-owned export.
+bool wavToMp3(const std::vector<uint8_t>& wav, const std::filesystem::path& mp3,
               const std::string& bitrate, std::string& err) {
   const std::string ff = findFfmpeg();
-  std::string cmd = "\"\"" + ff + "\" -y -loglevel error -i \"" + wav.string() +
-                    "\" -codec:a libmp3lame -b:a " + bitrate + " \"" + mp3.string() + "\"\"";
-  const int rc = runHidden(cmd);
-  if (rc != 0) {
-    err = "ffmpeg exited with code " + std::to_string(rc) + " (is ffmpeg installed / GTB_FFMPEG set?)";
+  if (bitrate.size() < 2 || bitrate.size() > 6 || bitrate.back() != 'k' ||
+      !std::all_of(bitrate.begin(), bitrate.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
+    err = "invalid MP3 bitrate";
     return false;
   }
+#ifdef _WIN32
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  HANDLE input = nullptr, writer = nullptr;
+  if (!CreatePipe(&input, &writer, &attributes, 0)) {
+    err = "cannot create MP3 input pipe";
+    return false;
+  }
+  if (!SetHandleInformation(writer, HANDLE_FLAG_INHERIT, 0)) {
+    CloseHandle(input);
+    CloseHandle(writer);
+    err = "cannot isolate MP3 input pipe";
+    return false;
+  }
+  HANDLE sink = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &attributes, OPEN_EXISTING, 0, nullptr);
+  if (sink == INVALID_HANDLE_VALUE) {
+    CloseHandle(input);
+    CloseHandle(writer);
+    err = "cannot create MP3 output sink";
+    return false;
+  }
+  // Launch ffmpeg directly, not a shell. stdin supplies the already-rendered
+  // WAV bytes, so no intermediate file needs a relaxed ownership policy.
+  std::string command = "\"" + ff + "\" -y -loglevel error -i pipe:0 -codec:a libmp3lame -b:a " +
+                        bitrate + " \"" + mp3.string() + "\"";
+  std::vector<char> buffer(command.begin(), command.end());
+  buffer.push_back(0);
+  STARTUPINFOA startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = input;
+  startup.hStdOutput = startup.hStdError = sink;
+  PROCESS_INFORMATION child{};
+  const bool launched = CreateProcessA(nullptr, buffer.data(), nullptr, nullptr, TRUE,
+      CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child) != FALSE;
+  CloseHandle(input);
+  CloseHandle(sink);
+  if (!launched) {
+    CloseHandle(writer);
+    err = "cannot launch MP3 encoder";
+    return false;
+  }
+  bool writtenAll = true;
+  size_t offset = 0;
+  while (offset < wav.size()) {
+    DWORD written = 0;
+    const DWORD count = static_cast<DWORD>(std::min<size_t>(wav.size() - offset, 65536));
+    if (!WriteFile(writer, wav.data() + offset, count, &written, nullptr) || written == 0) {
+      writtenAll = false;
+      break;
+    }
+    offset += written;
+  }
+  CloseHandle(writer);
+  const DWORD completed = WaitForSingleObject(child.hProcess, 120000);
+  DWORD code = 1;
+  if (completed != WAIT_OBJECT_0) {
+    TerminateProcess(child.hProcess, 1);  // Exact retained encoder handle, not a PID tree.
+    WaitForSingleObject(child.hProcess, 5000);
+  } else {
+    GetExitCodeProcess(child.hProcess, &code);
+  }
+  CloseHandle(child.hThread);
+  CloseHandle(child.hProcess);
+  if (!writtenAll || completed != WAIT_OBJECT_0 || code != 0) {
+    err = "MP3 encoder failed";
+    return false;
+  }
+#else
+  err = "streamed MP3 encoding requires Windows";
+  return false;
+#endif
   std::error_code ec;
   if (!std::filesystem::exists(mp3, ec)) {
     err = "ffmpeg produced no output";
@@ -1520,29 +1717,11 @@ bool exportMidi(std::vector<uint8_t>& out, std::string& err) {
   if (!currentSeqBytes(image, base, prio, ir, err)) return false;
 
   const uint16_t division = 48;  // PPQN
-  double bpm = 120.0;
   auto* m = g_session->model.get();
-  for (int t = 0; t < m->trackCount(); ++t) {
-    const auto* d = m->trackData(t);
-    if (!d) continue;
-    bool done = false;
-    for (const auto& s : d->settings) {
-      if (s.type == CapcomSettingType::Tempo) {
-        const uint16_t tw = static_cast<uint16_t>((s.value1 << 8) | s.value2);
-        if (tw) bpm = 60000000.0 / (48.0 * 125.0 * 64.0 * 2.0) * (tw / 256.0);
-        done = true;
-        break;
-      }
-    }
-    if (done) break;
-  }
+  const json tempos = stateJson()["tempoMap"];
 
   // Track 0: tempo + lossless blob.
   std::vector<uint8_t> t0;
-  midiVarLen(t0, 0);
-  const uint32_t usPerQuarter = static_cast<uint32_t>(60000000.0 / (bpm > 0 ? bpm : 120.0));
-  t0.push_back(0xFF); t0.push_back(0x51); t0.push_back(0x03);
-  t0.push_back((usPerQuarter >> 16) & 0xFF); t0.push_back((usPerQuarter >> 8) & 0xFF); t0.push_back(usPerQuarter & 0xFF);
   // sequencer-specific meta: "GTB1" + base(2 BE) + priority(1) + len(2 BE) + sequence bytes
   const uint16_t seqLen = static_cast<uint16_t>(image.size());
   std::vector<uint8_t> blob = {'G', 'T', 'B', '1', static_cast<uint8_t>((base >> 8) & 0xFF),
@@ -1553,6 +1732,22 @@ bool exportMidi(std::vector<uint8_t>& out, std::string& err) {
   t0.push_back(0xFF); t0.push_back(0x7F);
   midiVarLen(t0, static_cast<uint32_t>(blob.size()));
   t0.insert(t0.end(), blob.begin(), blob.end());
+  uint32_t previousTempoTick = 0;
+  for (const auto& tempo : tempos) {
+    const uint32_t tick = tempo["tick"].get<uint32_t>();
+    const double bpm = tempo["bpm"].get<double>();
+    const auto usPerQuarter = static_cast<uint32_t>(std::llround(60000000.0 / bpm));
+    if (usPerQuarter == 0 || usPerQuarter > 0xFFFFFF) {
+      err = "Native tempo is outside the standard MIDI tempo range";
+      return false;
+    }
+    midiVarLen(t0, tick - previousTempoTick);
+    t0.push_back(0xFF); t0.push_back(0x51); t0.push_back(0x03);
+    t0.push_back((usPerQuarter >> 16) & 0xFF);
+    t0.push_back((usPerQuarter >> 8) & 0xFF);
+    t0.push_back(usPerQuarter & 0xFF);
+    previousTempoTick = tick;
+  }
   midiVarLen(t0, 0); t0.push_back(0xFF); t0.push_back(0x2F); t0.push_back(0x00);
 
   std::vector<uint8_t> midi;
@@ -1670,7 +1865,7 @@ bool importMidiGeneric(const std::string& midiPath, const json& opts, std::strin
 // banks which cannot themselves be encoded as a table entry's starting bank.
 
 constexpr uint32_t kRomSongTablePc = 0x20000;
-constexpr int kRomSongSlots = 0x30;
+constexpr int kRomSongSlots = RomUpload::SLOT_COUNT;
 constexpr uint32_t kRomStockSize = 0x80000;     // 512 KB, no free space inside
 constexpr uint32_t kRomMaximumSize = 0x400000; // standard LoROM, no ExLoROM guessing
 constexpr uint8_t kRomBankBase = 0x84;
@@ -1697,32 +1892,19 @@ bool romPcReachable(uint32_t pc) {
 
 RomSlotInfo resolveRomSlot(const std::vector<uint8_t>& rom, uint32_t hdr, int slot) {
   RomSlotInfo out;
-  if (slot < 0 || slot >= kRomSongSlots || hdr > rom.size()) {
+  RomUpload::Stream stream;
+  std::string error;
+  if (!RomUpload::Read(rom, hdr, slot, stream, error) || stream.blocks.size() != 1 || stream.entry != 0) {
     return out;
   }
-  const uint32_t entry = hdr + kRomSongTablePc + static_cast<uint32_t>(slot) * 3;
-  if (entry + 3 > rom.size()) return out;
-  const uint16_t word = rd16le(rom, entry);
-  const uint8_t byte2 = rom[entry + 2];
-  const uint64_t pc = static_cast<uint64_t>((byte2 | kRomBankBase) & 0x7F) * 0x8000 + (word & 0x7FFF);
-  const uint64_t filePos = hdr + pc;
-  if (filePos + 4 >= rom.size()) return out;
-  const uint16_t size = rd16le(rom, static_cast<uint32_t>(filePos));
-  const uint16_t load = rd16le(rom, static_cast<uint32_t>(filePos) + 2);
-  if (size == 0 || size > kSongAramCapacity || load != kSongAramBase || filePos + 8 + size > rom.size()) {
+  const auto& block = stream.blocks.front();
+  if (block.size > kSongAramCapacity || block.address != kSongAramBase) {
     return out;
   }
-  // Support only the single-block song format, not driver/SFX/multi-block data.
-  if (!std::all_of(rom.begin() + filePos + 4 + size, rom.begin() + filePos + 8 + size,
-                   [](uint8_t v) { return v == 0; })) {
-    return out;
-  }
-  if (pc < kRomSongTablePc + kRomSongSlots * 3 && kRomSongTablePc < pc + size + 8) {
-    return out;
-  }
-  out.blobPc = static_cast<uint32_t>(pc);
-  out.seqSize = size;
-  out.loadPtr = load;
+  // Single-block editing stays separate from parsing boot/SFX/patch streams.
+  out.blobPc = stream.beginPc;
+  out.seqSize = static_cast<uint16_t>(block.size);
+  out.loadPtr = static_cast<uint16_t>(block.address);
   out.valid = true;
   return out;
 }
@@ -1861,6 +2043,47 @@ void updateSnesChecksum(std::vector<uint8_t>& rom, uint32_t hdr) {
   wr16le(rom, sum, static_cast<uint16_t>(s & 0xFFFF));
 }
 
+bool romNeedsOwnedValidation(const std::vector<uint8_t>& rom, uint32_t hdr) {
+  for (int slot = 0; slot < kRomSongSlots; ++slot) {
+    if (slot != 0 && slot < 16) {
+      continue;
+    }
+    const uint32_t pointer = hdr + kRomSongTablePc + slot * 3;
+    const uint32_t pc = ((rom[pointer + 2] | 0x84) & 0x7f) * 0x8000u + (rd16le(rom, pointer) & 0x7fff);
+    const uint64_t tag = static_cast<uint64_t>(hdr) + pc + EarlyDriverPatch::OWNED_UPLOAD_CAPACITY;
+    if (tag + 8 <= rom.size() &&
+        std::memcmp(rom.data() + tag, EarlyDriverPatch::OWNED_UPLOAD_TAG, 8) == 0) {
+      return true;
+    }
+    RomUpload::Stream stream;
+    std::string error;
+    if (RomUpload::Read(rom, hdr, slot, stream, error)) {
+      for (const auto& block : stream.blocks) {
+        if ((slot == 0 || stream.blocks.size() > 1) &&
+            block.address < EarlyDriverPatch::RESERVATION_END &&
+            block.address + block.size > EarlyDriverPatch::CODE_BEGIN) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool romSoundBank(std::vector<uint8_t>& bank, std::string& err) {
+  if (g_session && g_session->isSpc) {
+    bank = g_session->originalBytes;
+  } else {
+    std::ifstream input(soundBankPath(), std::ios::binary);
+    bank.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+  }
+  if (bank.size() < 0x10180) {
+    err = "qualified ROM sound bank is unavailable";
+    return false;
+  }
+  return true;
+}
+
 bool openRomSong(const std::string& path, int slot, std::string& err) {
   std::ifstream in(path, std::ios::binary);
   if (!in) { err = "cannot open ROM"; return false; }
@@ -1869,10 +2092,26 @@ bool openRomSong(const std::string& path, int slot, std::string& err) {
   if (!validateRomLayout(rom, hdr, err)) {
     return false;
   }
-  auto info = resolveRomSlot(rom, hdr, slot);
-  if (!info.valid) { err = "cannot resolve song slot " + std::to_string(slot); return false; }
-  std::vector<uint8_t> seq(rom.begin() + hdr + info.blobPc + 4,
-                           rom.begin() + hdr + info.blobPc + 4 + info.seqSize);
+  const bool owned = romNeedsOwnedValidation(rom, hdr);
+  RomSlotInfo info;
+  CompatibilityPolicy::Config policy;
+  std::vector<uint8_t> seq;
+  if (owned) {
+    std::vector<uint8_t> bank;
+    EarlyDriverPatch::OwnedSong song;
+    if (!romSoundBank(bank, err) || !EarlyDriverPatch::ReadOwnedSong(rom, hdr, slot, bank, song, err)) {
+      return false;
+    }
+    seq = std::move(song.sequence);
+    policy = song.policy;
+    info.blobPc = song.blobPc;
+    info.seqSize = static_cast<uint16_t>(seq.size());
+    info.loadPtr = kSongAramBase;
+  } else {
+    info = resolveRomSlot(rom, hdr, slot);
+    if (!info.valid) { err = "cannot resolve song slot " + std::to_string(slot); return false; }
+    seq.assign(rom.begin() + hdr + info.blobPc + 4, rom.begin() + hdr + info.blobPc + 4 + info.seqSize);
+  }
   if (!loadSequenceImage(seq, info.loadPtr, std::filesystem::path(path).filename().string() +
                                                 " [slot " + std::to_string(slot) + "]", err)) {
     return false;
@@ -1886,6 +2125,8 @@ bool openRomSong(const std::string& path, int slot, std::string& err) {
   rc->origSeq = seq;
   rc->path = path;
   g_session->rom = std::move(rc);
+  g_session->compatibility = policy;
+  g_session->compatibilityReservation = owned;
   return true;
 }
 
@@ -1924,6 +2165,46 @@ bool exportRomSong(const std::string& romPath, int slot, const std::string& outP
 
   if (!validateRomLayout(rom, hdr, err)) {
     return false;
+  }
+
+  const bool ownedLayout = romNeedsOwnedValidation(rom, hdr);
+  if (ownedLayout || g_session->compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1) {
+    if (base != kSongAramBase || prio) {
+      err = "compatibility ROM export requires a canonical target sequence";
+      return false;
+    }
+    std::vector<uint8_t> bank, candidate;
+    if (!currentStockSpc(bank, err)) {
+      return false;
+    }
+    const bool built = ownedLayout ? EarlyDriverPatch::BuildUpdatedRomImage(
+        rom, hdr, slot, image, g_session->compatibility, bank, candidate, err) :
+        EarlyDriverPatch::BuildInitialRomImage(rom, hdr, slot, image, g_session->compatibility, bank, candidate, err);
+    if (!built || !writeFileAtomically(outPath, candidate, err)) {
+      return false;
+    }
+    if (result) {
+      RomUpload::Stream written;
+      std::string ignored;
+      RomUpload::Read(candidate, hdr, slot, written, ignored);
+      result->relocated = !ownedLayout;
+      result->romSize = candidate.size() - hdr;
+      result->blobPc = written.beginPc;
+    }
+    RomUpload::Stream written;
+    std::string ignored;
+    RomUpload::Read(candidate, hdr, slot, written, ignored);
+    auto context = std::make_unique<RomContext>();
+    context->headerOffset = hdr;
+    context->slot = slot;
+    context->blobPc = written.beginPc;
+    context->capacity = EarlyDriverPatch::CODE_BEGIN - kSongAramBase;
+    context->origSeq = image;
+    context->path = outPath;
+    context->rom = std::move(candidate);
+    g_session->rom = std::move(context);
+    g_session->compatibilityReservation = true;
+    return true;
   }
 
   auto info = resolveRomSlot(rom, hdr, slot);
@@ -2025,6 +2306,16 @@ json handle(json req) {
   // Both standalone edits and nested group edits must preserve the whole
   // history on failure, and create only one undo entry on success.
   std::unique_ptr<CapcomPianoRollModel::EditTransaction> noteTransaction;
+  std::unique_ptr<CapcomPianoRollModel::EditTransaction> compatibilityTransaction;
+  const std::vector<std::string> compatibilityEdits = {
+      "placeNote", "resizeNote", "moveNote", "insertNote", "moveNotes", "replaceLoop", "setNote",
+      "setInstrument", "eraseNote", "addSetting", "optimize", "updateSetting", "removeSetting",
+      "createLoop", "updateLoopCount", "removeLoop", "undo", "redo", "setAllocationFloor"};
+  if (model() && (g_session->compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1 ||
+                  g_session->compatibilityReservation) &&
+      std::find(compatibilityEdits.begin(), compatibilityEdits.end(), cmd) != compatibilityEdits.end()) {
+    compatibilityTransaction = std::make_unique<CapcomPianoRollModel::EditTransaction>(*model());
+  }
   if (model() && (cmd == "placeNote" || cmd == "resizeNote" || cmd == "moveNote" || cmd == "insertNote")) {
     noteTransaction = std::make_unique<CapcomPianoRollModel::EditTransaction>(*model());
   }
@@ -2043,6 +2334,29 @@ json handle(json req) {
     }
   } else if (cmd == "state") {
     ok = need(true);
+  } else if (cmd == "setCompatibility" && need(true)) {
+    CompatibilityPolicy::Config policy;
+    if (!req.contains("compatibility")) {
+      err = "compatibility settings are required";
+    } else if (CompatibilityPolicy::Parse(req["compatibility"], policy, err)) {
+      if (policy.mode == CompatibilityPolicy::Mode::Stock) {
+        g_session->compatibility = policy;
+        ok = true;
+      } else {
+        std::vector<uint8_t> stock, sequence, preview;
+        uint32_t base = 0;
+        bool priority = false;
+        CapcomSeqIR ir;
+        if (currentStockSpc(stock, err) && currentSeqBytes(sequence, base, priority, ir, err)) {
+          if (base != 0x0d20 || priority) {
+            err = "compatibility playback requires a canonical target sequence";
+          } else if (EarlyDriverPatch::BuildSpc(stock, sequence, policy, preview, err)) {
+            g_session->compatibility = policy;
+            ok = true;
+          }
+        }
+      }
+    }
   } else if (cmd == "moveNotes" && need(true)) {
     CapcomPianoRollModel::EditTransaction transaction(*model());
     auto items = req.at("items");
@@ -2077,7 +2391,9 @@ json handle(json req) {
           err = "Group move contains a missing note or out-of-range destination";
           break;
         }
-        const auto moved = handle({{"cmd", "placeNote"}, {"track", track}, {"note", note},
+        // A group is a channel-preserving translation, not independent
+        // "place anywhere" drops that can silently spill onto other voices.
+        const auto moved = handle({{"cmd", "moveNote"}, {"track", track}, {"note", note},
                                    {"tick", targetTick}, {"pitch", targetPitch}});
         if (!moved.value("ok", false)) {
           ok = false;
@@ -2176,7 +2492,7 @@ json handle(json req) {
           std::string e2;
           if (!m->eraseNotes({{fromTrack, noteIdx}}, &e2)) continue;
           uint32_t insertedTick = 0;
-          bool placed = m->InsertNoteAtTick(t, tick, pitch, note.deltaTicks, &insertedTick, nullptr, &e2, &note);
+          bool placed = m->InsertNoteAtTick(t, tick, pitch, note.deltaTicks, &insertedTick, nullptr, &e2, &note, true);
           if (!placed && e2.find("No event at this position") != std::string::npos) {
             e2.clear();
             placed = m->AppendNoteAtTick(t, tick, pitch, note.deltaTicks, &e2, &note);
@@ -2230,16 +2546,28 @@ json handle(json req) {
         // segment of a tie. A no-op must not consume the previous Undo.
         ok = true;
       } else if (m->eraseNotes({{track, noteIdx}}, &err)) {
+        // Shrinking a displayed tie may cross its own articulation controls.
+        // Keep these controls, but do not grant ordinary growth permission to
+        // cross unrelated live settings. Preserve the span's sounding ratio.
+        auto resizedSource = note;
+        const bool shrinkTie = note.segments.size() > 1 && newLen > 0 && newLen < note.deltaTicks;
+        if (shrinkTie) {
+          resizedSource.segments.clear();
+          resizedSource.deltaTicks = newLen;
+          resizedSource.durationTicks = static_cast<uint32_t>(
+              static_cast<uint64_t>(note.durationTicks) * newLen / note.deltaTicks);
+        }
+        const auto* resizeSource = shrinkTie ? &resizedSource : nullptr;
         uint32_t insertedTick = 0;
         ok = m->InsertNoteAtTick(track, note.startTick, note.midiKey, newLen,
-                                 &insertedTick, nullptr, &err);
+                                 &insertedTick, nullptr, &err, resizeSource, shrinkTie);
         if (!ok && err.find("bytes are allocated") != std::string::npos) {
           uint32_t b0 = 0, b1 = 0;
           std::string optErr;
           if (verifiedOptimize(&b0, &b1, &optErr) && b1 < b0) {
             err.clear();
             ok = m->InsertNoteAtTick(track, note.startTick, note.midiKey, newLen,
-                                     &insertedTick, nullptr, &err);
+                                     &insertedTick, nullptr, &err, resizeSource, shrinkTie);
           }
         }
         if (!ok) {
@@ -2379,11 +2707,19 @@ json handle(json req) {
       json doc;
       doc["format"] = "gtb-session";
       doc["version"] = 1;
+      doc["compatibility"] = CompatibilityPolicy::Serialize(g_session->compatibility);
+      doc["compatibilityReservation"] = g_session->compatibilityReservation;
+      if (!currentStockSpc(spc, err)) {
+        throw std::runtime_error("session stock bank is unavailable");
+      }
       doc["spcBase64"] = base64Encode(spc);
       // carry the byte allocation: a reopened session must keep the room the
       // song had (the ARAM song window, not its current footprint)
       uint32_t used = 0, budget = 0;
-      if (g_session->model->byteUsage(&used, &budget)) doc["allocation"] = budget;
+      if (g_session->model->byteUsage(&used, &budget)) {
+        doc["allocation"] = std::min(budget, g_session->compatibilityReservation ?
+            EarlyDriverPatch::CODE_BEGIN - kSongAramBase : kSongAramCapacity);
+      }
       if (req.contains("extra")) doc["extra"] = req["extra"];
       // atomic: a failed write (disk full, locked file) must neither truncate
       // the existing session nor report success
@@ -2396,18 +2732,50 @@ json handle(json req) {
     if (!in) { err = "cannot read session file"; }
     else {
       json doc = json::parse(in, nullptr, false);
-      if (doc.is_discarded() || doc.value("format", "") != "gtb-session") {
+      CompatibilityPolicy::Config compatibility;
+      if (!doc.is_object() || !doc.contains("format") || !doc["format"].is_string() ||
+          doc["format"].get<std::string>() != "gtb-session") {
         err = "not a gtb session file";
+      } else if (!CompatibilityPolicy::ReadNewDocumentPolicy(doc, compatibility, err)) {
+        // Validate before touching the current song or creating a backing file.
+      } else if (doc.contains("compatibilityReservation") && !doc["compatibilityReservation"].is_boolean()) {
+        err = "invalid session compatibility reservation";
+      } else if (doc.contains("allocation") &&
+                 (!doc["allocation"].is_number_integer() || doc["allocation"].get<int64_t>() < 0 ||
+                  doc["allocation"].get<uint64_t>() > kSongAramCapacity)) {
+        err = "invalid session allocation";
       } else {
         std::vector<uint8_t> spc;
         if (!base64Decode(doc.value("spcBase64", ""), spc)) {
           err = "corrupt session payload";
         } else {
+          const bool reserved = doc.value("compatibilityReservation", false);
+          if (compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1 || reserved) {
+            std::vector<uint8_t> preview;
+            if (spc.size() < 0x10180) {
+              err = "corrupt compatibility session payload";
+            } else {
+              const std::vector<uint8_t> sequence(spc.begin() + 0xe20, spc.begin() + 0x3a00);
+              const auto validation = compatibility.mode == CompatibilityPolicy::Mode::EarlyCapcomV1 ?
+                  compatibility : CompatibilityPolicy::Config{
+                      CompatibilityPolicy::Mode::EarlyCapcomV1, CompatibilityPolicy::Source::FinalFight, 88, false};
+              EarlyDriverPatch::BuildSpc(spc, sequence, validation, preview, err);
+            }
+          }
+          if (!err.empty()) {
+            resp["ok"] = false;
+            resp["error"] = err;
+            return resp;
+          }
           auto tmp = operationTempPath("session", ".spc");
           std::ofstream out(tmp, std::ios::binary);
           out.write(reinterpret_cast<const char*>(spc.data()), static_cast<std::streamsize>(spc.size()));
           out.close();
           ok = loadSong(tmp.string(), 0x0D20, err);
+          if (ok) {
+            g_session->compatibility = compatibility;
+            g_session->compatibilityReservation = reserved;
+          }
           std::error_code cleanupError;
           std::filesystem::remove(tmp, cleanupError);
           if (ok && doc.contains("allocation") && g_session && g_session->model) {
@@ -2438,7 +2806,7 @@ json handle(json req) {
           if (!o) { err = "cannot write WAV file"; }
           else o.write(reinterpret_cast<const char*>(wav.data()), static_cast<std::streamsize>(wav.size()));
         } else {
-          p = renderToTemp(wav, "song");
+          p = renderToTemp(wav, "song", err);
         }
         if (err.empty()) {
           resp["wav"] = p.string();
@@ -2478,8 +2846,23 @@ json handle(json req) {
       rom.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
       const uint32_t hdr = (rom.size() % 0x8000) == 512 ? 512 : 0;
       json slotArr = json::array();
-      const bool supported = validateRomLayout(rom, hdr, err);
-      for (int s = 0; supported && s < kRomSongSlots; ++s) {
+      bool supported = validateRomLayout(rom, hdr, err);
+      const bool owned = supported && romNeedsOwnedValidation(rom, hdr);
+      if (owned) {
+        std::vector<uint8_t> bank;
+        EarlyDriverPatch::OwnedSong checked;
+        std::vector<EarlyDriverPatch::StoredUpload> uploads;
+        supported = romSoundBank(bank, err) && EarlyDriverPatch::ReadOwnedSong(rom, hdr, 16, bank, checked, err) &&
+            EarlyDriverPatch::ReadOwnedRom(rom, hdr, uploads, err);
+        if (supported) {
+          for (int slot = 16; slot < kRomSongSlots; ++slot) {
+            const auto& upload = uploads[slot - 15];
+            slotArr.push_back({{"slot", slot}, {"size", upload.stream.blocks.back().size},
+                               {"compatibility", CompatibilityPolicy::Serialize(upload.policy)}});
+          }
+        }
+      }
+      for (int s = 0; supported && !owned && s < kRomSongSlots; ++s) {
         auto info = resolveRomSlot(rom, hdr, s);
         if (info.valid && info.loadPtr == 0x0D20) {
           slotArr.push_back({{"slot", s}, {"size", info.seqSize}});
@@ -2600,12 +2983,11 @@ json handle(json req) {
       }
       std::vector<uint8_t> wav;
       if (renderSpcWav(spc, req.value("seconds", 30), muteMask, wav, err)) {
-        const auto wp = renderToTemp(wav, "song");
         const std::string dest = req.value("path", std::string());
         const std::filesystem::path mp =
             dest.empty() ? operationTempPath("render", ".mp3")
                          : std::filesystem::path(dest);
-        if (wavToMp3(wp, mp, req.value("bitrate", std::string("192k")), err)) {
+        if (wavToMp3(wav, mp, req.value("bitrate", std::string("192k")), err)) {
           resp["mp3"] = mp.string();
           ok = true;
         }
@@ -2647,8 +3029,11 @@ json handle(json req) {
     if (previewNoteSpc(program, octave, false, 0xC0, keyIndex, spc, err)) {
       std::vector<uint8_t> wav;
       if (renderSpcWav(spc, 1, 0, wav, err)) {
-        resp["wav"] = renderToTemp(wav, "note").string();
-        ok = true;
+        const auto path = renderToTemp(wav, "note", err);
+        if (err.empty()) {
+          resp["wav"] = path.string();
+          ok = true;
+        }
       }
     }
   } else if (cmd == "renderNote" && need(true)) {
@@ -2664,12 +3049,28 @@ json handle(json req) {
       if (previewNoteSpc(n.program, n.octave, n.octaveUp, n.durationRate, n.statusByte, spc, err)) {
         std::vector<uint8_t> wav;
         if (renderSpcWav(spc, req.value("seconds", 1), 0, wav, err)) {
-          const auto p = renderToTemp(wav, "note");
-          resp["wav"] = p.string();
-          ok = true;
+          const auto p = renderToTemp(wav, "note", err);
+          if (err.empty()) {
+            resp["wav"] = p.string();
+            ok = true;
+          }
         }
       }
     }
+  } else if (cmd == "releaseRender") {
+#ifdef _WIN32
+    const auto owned = g_renderFiles.find(req.value("path", std::string()));
+    if (owned == g_renderFiles.end()) {
+      err = "render file is not owned by this engine";
+    } else if (!CloseHandle(owned->second)) {
+      err = "cannot release owned render file";
+    } else {
+      g_renderFiles.erase(owned);
+      ok = true;
+    }
+#else
+    err = "process render lifetime requires Windows";
+#endif
   } else if (cmd == "close") {
     g_session.reset();
     ok = true;
@@ -2677,11 +3078,26 @@ json handle(json req) {
     err = "unknown or invalid command: " + cmd;
   }
 
+  if (ok && compatibilityTransaction) {
+    std::vector<uint8_t> checkedSpc;
+    ok = currentSpc(checkedSpc, err);
+  }
   if (noteTransaction) {
     if (ok) ok = noteTransaction->commit(&err);
     if (!ok) {
       std::string rollbackError;
       if (!noteTransaction->rollback(&rollbackError)) err += "; " + rollbackError;
+    }
+  }
+  if (compatibilityTransaction) {
+    if (ok) {
+      ok = compatibilityTransaction->commit(&err, false);
+    }
+    if (!ok) {
+      std::string rollbackError;
+      if (!compatibilityTransaction->rollback(&rollbackError)) {
+        err += "; " + rollbackError;
+      }
     }
   }
   resp["ok"] = ok;

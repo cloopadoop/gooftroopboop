@@ -16,6 +16,11 @@ export class AudioPlayer {
   onTick: ((seconds: number, duration: number) => void) | null = null;
   onEnded: (() => void) | null = null;
   private raf = 0;
+  private loadGeneration = 0;
+
+  beginLoad(): number { return ++this.loadGeneration; }
+  cancelLoad() { ++this.loadGeneration; }
+  isLoadCurrent(generation: number): boolean { return generation === this.loadGeneration; }
 
   constructor() {
     this.ctx = new AudioContext();
@@ -61,14 +66,22 @@ export class AudioPlayer {
     }
   }
 
-  async load(url: string): Promise<void> {
+  async load(url: string, generation = this.beginLoad()): Promise<void> {
+    if (!this.isLoadCurrent(generation)) return;
     const data = await fetch(url).then((r) => r.arrayBuffer());
-    this.buffer = await this.ctx.decodeAudioData(data);
+    if (!this.isLoadCurrent(generation)) return;
+    const buffer = await this.ctx.decodeAudioData(data);
+    if (!this.isLoadCurrent(generation)) return;
+    this.stopSource();
+    this.playing = false;
+    cancelAnimationFrame(this.raf);
+    this.buffer = buffer;
     this.offset = 0;
   }
 
   play(fromSeconds?: number) {
     if (!this.buffer) return;
+    cancelAnimationFrame(this.raf);
     this.stopSource();
     if (fromSeconds !== undefined) this.offset = Math.max(0, Math.min(fromSeconds, this.duration));
     const src = this.ctx.createBufferSource();
@@ -95,6 +108,7 @@ export class AudioPlayer {
   }
 
   pause() {
+    this.cancelLoad();
     if (!this.playing) return;
     this.offset = this.current;
     this.stopSource();
@@ -103,6 +117,8 @@ export class AudioPlayer {
   }
 
   stop() {
+    this.cancelLoad();
+    this.stopPreview();
     this.stopSource();
     this.playing = false;
     this.offset = 0;
@@ -139,29 +155,49 @@ export class AudioPlayer {
 
   private previewSrc: AudioBufferSourceNode | null = null;
   private previewGain: GainNode | null = null;
+  private previewGeneration = 0;
+
+  // Reserve before the engine render, not just before WAV decoding.
+  beginPreview(): number {
+    this.stopPreview();
+    return this.previewGeneration;
+  }
 
   // One-shot note preview from a rendered WAV url. A new preview replaces the
   // previous one; stopPreview() cuts it early (e.g. mouse released).
-  async preview(url: string) {
+  async preview(url: string, generation = this.beginPreview()) {
+    if (generation !== this.previewGeneration) return;
     const data = await fetch(url).then((r) => r.arrayBuffer());
+    if (generation !== this.previewGeneration) return;
     const buf = await this.ctx.decodeAudioData(data);
-    this.stopPreview();
+    if (generation !== this.previewGeneration) return;
+    if (this.ctx.state === "suspended") await this.ctx.resume();
+    if (generation !== this.previewGeneration) return;
     const s = this.ctx.createBufferSource();
     s.buffer = buf;
     // through a gain node so an early cut can release without clicking
     const g = this.ctx.createGain();
     s.connect(g); g.connect(this.ctx.destination);
-    if (this.ctx.state === "suspended") await this.ctx.resume();
+    s.onended = () => {
+      s.disconnect(); g.disconnect();
+      if (this.previewSrc === s) {
+        this.previewSrc = null; this.previewGain = null;
+      }
+    };
     s.start();
     this.previewSrc = s; this.previewGain = g;
   }
 
   stopPreview() {
+    ++this.previewGeneration;
     const s = this.previewSrc, g = this.previewGain;
     this.previewSrc = null; this.previewGain = null;
     if (!s || !g) return;
     g.gain.setValueAtTime(g.gain.value, this.ctx.currentTime);
     g.gain.linearRampToValueAtTime(0, this.ctx.currentTime + 0.05);
-    setTimeout(() => { try { s.stop(); } catch { /* ended */ } }, 80);
+    setTimeout(() => {
+      try { s.stop(); } catch { /* ended */ }
+      s.disconnect(); g.disconnect();
+    }, 80);
   }
 }

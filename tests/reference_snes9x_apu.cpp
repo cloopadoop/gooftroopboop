@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <string>
 #include <vector>
 
 SSettings Settings{};
@@ -23,9 +24,20 @@ void reference_dsp_write(int clock, unsigned address, unsigned value) {
 void S9xMSU1Generate(uint64) {}
 
 int main(int argc, char** argv) {
-  if (argc != 4) {
-    std::fprintf(stderr, "Usage: reference-apu input.spc output.pcm seconds\n");
+  if (argc != 4 && argc != 5) {
+    std::fprintf(stderr, "Usage: reference-apu input.spc output.pcm seconds [start-command]\n");
     return 2;
+  }
+  unsigned start_command = 0xfb;
+  if (argc == 5) {
+    const std::string argument(argv[4]);
+    if (argument.empty() || argument.size() > 3 || argument.find_first_not_of("0123456789") != std::string::npos) {
+      return 2;
+    }
+    start_command = static_cast<unsigned>(std::stoul(argument));
+    if (start_command > 255) {
+      return 2;
+    }
   }
   const int seconds = std::atoi(argv[3]);
   if (seconds < 1 || seconds > 120) {
@@ -74,7 +86,7 @@ int main(int argc, char** argv) {
   }
   SNES::cpu.port_write(1, 0);
   SNES::cpu.port_write(3, 0);
-  SNES::cpu.port_write(0, 0xfb);
+  SNES::cpu.port_write(0, start_command);
   Resampler samples(8192);
   SNES::dsp.spc_dsp.set_output(&samples);
   std::ofstream output(argv[2], std::ios::binary | std::ios::trunc);

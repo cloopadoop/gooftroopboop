@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <map>
 
 CapcomSnesWriter::CapcomSnesWriter() {}
 
@@ -86,11 +87,17 @@ bool CapcomSnesWriter::quantizeMidiToSEQPPQN(const MidiReader& midi) {
     
     for (const auto& note : midiTracks[t].notes) {
       Note quantNote;
-      quantNote.absTime = static_cast<uint32_t>(std::round(note.absTime * ppqnRatio));
+      const double start = std::round(note.absTime * ppqnRatio);
+      const double end = std::round((static_cast<double>(note.absTime) + note.duration) * ppqnRatio);
+      if (start > std::numeric_limits<uint32_t>::max() || end > std::numeric_limits<uint32_t>::max()) {
+        m_errorMessage = "MIDI note endpoint exceeds the supported timeline";
+        return false;
+      }
+      quantNote.absTime = static_cast<uint32_t>(start);
       quantNote.channel = note.channel;
       quantNote.key = note.key;
       quantNote.velocity = note.velocity;
-      quantNote.duration = static_cast<uint32_t>(std::round(note.duration * ppqnRatio));
+      quantNote.duration = static_cast<uint32_t>(end) - quantNote.absTime;
       if (quantNote.duration == 0) quantNote.duration = 1;
       tempNotes.push_back(quantNote);
     }
@@ -261,7 +268,7 @@ bool CapcomSnesWriter::quantizeMidiToSEQPPQN(const MidiReader& midi) {
     m_tempos.push_back({0, 500000});  // 120 BPM default MIDI tempo
   }
   else if (m_tempos.front().absTime != 0) {
-    m_tempos.insert(m_tempos.begin(), {0, m_tempos.front().microSecondsPerQuarter});
+    m_tempos.insert(m_tempos.begin(), {0, 500000});
   }
 
   // Split polyphonic source tracks into monophonic lanes, then allocate lanes to 8 hardware tracks.
@@ -681,7 +688,7 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
       (trackIndex < static_cast<int>(m_trackPrograms.size())) ? m_trackPrograms[trackIndex] : kEmptyPrograms;
   
   // Skip empty tracks entirely
-  bool hasTempos = (trackIndex == 0 && !m_tempos.empty());
+  bool hasTempos = trackIndex == 0;
   if (notes.empty() && controls.empty() && programs.empty() && !hasTempos) {
     // Capcom V1 commonly uses valid pointers for all 8 channels.
     // Emit an explicit empty track so header pointers stay non-zero.
@@ -705,8 +712,9 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
 
   // Emit explicit starting tempo for every active track.
   // This prevents engine/default tempo drift when only one track carries tempo events.
-  if (!m_tempos.empty() && (!notes.empty() || !controls.empty() || !programs.empty())) {
-    double startBpm = m_tempos.front().getBPM();
+  if (trackIndex == 0 || !notes.empty() || !controls.empty() || !programs.empty()) {
+    const double startBpm = !m_tempos.empty() && m_tempos.front().absTime == 0 ?
+        m_tempos.front().getBPM() : 120.0;
     uint16_t capcomTempo = BPMToTempo(startBpm);
     write8(out, EVENT_TEMPO);
     write16BE(out, capcomTempo);
@@ -747,11 +755,14 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
     // Emit explicit initial octave to avoid relying on implicit engine state.
     write8(out, EVENT_OCTAVE);
     write8(out, state.octave);
+
+    write8(out, EVENT_DURATION);
+    write8(out, state.durationRate);
   }
 
   // Merge all events by time
   struct Event {
-    enum Type { NOTE, CONTROL, PROGRAM, TEMPO } type;
+    enum Type { NOTE, NOTE_END, CONTROL, PROGRAM, TEMPO } type;
     uint32_t absTime;
     size_t index;  // Index into respective array
   };
@@ -760,6 +771,7 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
   
   for (size_t i = 0; i < notes.size(); i++) {
     events.push_back({Event::NOTE, notes[i].absTime, i});
+    events.push_back({Event::NOTE_END, notes[i].absTime + notes[i].duration, i});
   }
   for (size_t i = 0; i < controls.size(); i++) {
     events.push_back({Event::CONTROL, controls[i].absTime, i});
@@ -774,12 +786,38 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
     }
   }
 
+  // Preserve absolute time. A native one-tick interval cannot be encoded;
+  // coalesce it once, rather than accumulating a rounding error per fragment.
+  std::map<uint32_t, uint32_t> boundaries;
+  boundaries.emplace(0, 0);
+  for (const auto& event : events) {
+    boundaries.emplace(event.absTime, event.absTime);
+  }
+  uint32_t previousBoundary = 0;
+  size_t movedBoundaries = 0;
+  for (auto& [requested, encoded] : boundaries) {
+    if (requested - previousBoundary == 1) {
+      encoded = previousBoundary;
+      ++movedBoundaries;
+    } else {
+      previousBoundary = requested;
+    }
+  }
+  for (auto& event : events) {
+    event.absTime = boundaries.at(event.absTime);
+  }
+  if (movedBoundaries) {
+    addWarning("Native one-tick boundaries coalesced without cumulative drift: "
+               + std::to_string(movedBoundaries));
+  }
+
   std::stable_sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
     if (a.absTime != b.absTime) {
       return a.absTime < b.absTime;
     }
     const auto priority = [](Event::Type t) {
       switch (t) {
+        case Event::NOTE_END: return -1;
         case Event::TEMPO: return 0;
         case Event::CONTROL: return 1;
         case Event::PROGRAM: return 2;
@@ -791,17 +829,21 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
     return priority(a.type) < priority(b.type);
   });
 
-  // Track state for deduplication
   uint32_t currentTime = 0;
-  bool durationWritten = false;
+  size_t activeNote = notes.size();
+  uint32_t activeStart = 0;
+  uint32_t activeEnd = 0;
+  size_t omittedShortNotes = 0;
 
   for (const auto& event : events) {
     if (event.absTime > currentTime) {
-      uint32_t gapTicks = event.absTime - currentTime;
-      if (gapTicks > 1) {
-        emitRest(gapTicks, state, out);
+      const uint32_t span = event.absTime - currentTime;
+      if (activeNote < notes.size()) {
+        emitNote(notes[activeNote].key, span, currentTime - activeStart,
+                 activeEnd - activeStart, state, out);
+      } else {
+        emitRest(span, state, out);
       }
-      // 1 tick cannot be represented by Capcom note lengths; skip such tiny gaps.
       currentTime = event.absTime;
     }
 
@@ -809,28 +851,14 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
       case Event::NOTE: {
         const auto& note = notes[event.index];
 
-        uint32_t noteTicks = note.duration;
-        if (event.absTime < currentTime) {
-          // Track format is monophonic; if MIDI overlaps notes, keep timing anchored by
-          // shrinking late notes so their end times stay aligned.
-          uint32_t overlap = currentTime - event.absTime;
-          if (overlap >= noteTicks) {
-            // Note is fully masked by an already-sounding note.
-            break;
-          }
-          noteTicks -= overlap;
-        }
-
-        // Capcom note lengths cannot represent 1 tick.
-        if (noteTicks <= 1) {
+        const uint32_t end = boundaries.at(note.absTime + note.duration);
+        if (end <= event.absTime) {
+          ++omittedShortNotes;
           break;
         }
-        
-        // Emit duration on first note if not yet written
-        if (!durationWritten) {
-          write8(out, EVENT_DURATION);
-          write8(out, state.durationRate);
-          durationWritten = true;
+        if (activeNote < notes.size()) {
+          m_errorMessage = "MIDI voice allocation left overlapping native notes";
+          return false;
         }
 
         // Keep packed notes on their original MIDI source instrument mapping.
@@ -845,11 +873,15 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
           }
         }
         
-        emitNote(note.key, noteTicks, state, out);
-        // Keep timeline monotonic; overlapping notes must not move time backward.
-        uint32_t noteEnd = currentTime + noteTicks;
-        if (noteEnd > currentTime) {
-          currentTime = noteEnd;
+        activeNote = event.index;
+        activeStart = event.absTime;
+        activeEnd = end;
+        break;
+      }
+
+      case Event::NOTE_END: {
+        if (activeNote == event.index) {
+          activeNote = notes.size();
         }
         break;
       }
@@ -902,6 +934,9 @@ bool CapcomSnesWriter::encodeTrack(int trackIndex) {
   }
 
   // End of track
+  if (omittedShortNotes) {
+    addWarning("Notes collapsed by native minimum-duration quantization: " + std::to_string(omittedShortNotes));
+  }
   if (m_config.loopStartTick >= 0 && trackIndex == 0) {
     // TODO: Add loop support
     addWarning("Loop support not yet implemented");
@@ -941,7 +976,8 @@ void CapcomSnesWriter::emitRest(uint32_t ticks, TrackState& state, std::vector<u
   }
 }
 
-void CapcomSnesWriter::emitNote(uint8_t key, uint32_t ticks, TrackState& state, std::vector<uint8_t>& out) {
+void CapcomSnesWriter::emitNote(uint8_t key, uint32_t ticks, uint32_t noteOffset, uint32_t noteDuration,
+                              TrackState& state, std::vector<uint8_t>& out) {
   // Calculate octave and key index
   uint8_t octave = key / 12;
   uint8_t keyInOctave = key % 12;
@@ -968,7 +1004,11 @@ void CapcomSnesWriter::emitNote(uint8_t key, uint32_t ticks, TrackState& state, 
     state.octaveUp = needOctaveUp;
   }
 
-  // Emit note(s) to cover duration
+  // One original note owns the gate, even across control/tempo boundaries.
+  // Slur is latched from the previous note: clear it before the final sounding
+  // segment so the following source note still gets a new attack.
+  const uint64_t gateEnd = static_cast<uint64_t>(noteDuration) *
+      (m_config.initialDurationRate ? m_config.initialDurationRate : 256);
   while (ticks > 0) {
     bool useDotted = false;
     bool useTriplet = false;
@@ -977,6 +1017,27 @@ void CapcomSnesWriter::emitNote(uint8_t key, uint32_t ticks, TrackState& state, 
     uint32_t lenTicks = 192 >> (7 - lenIndex);
     if (useDotted) lenTicks = lenTicks + lenTicks / 2;
     if (useTriplet) lenTicks = lenTicks * 2 / 3;
+
+    const uint64_t start = static_cast<uint64_t>(noteOffset) * 256;
+    if (start >= gateEnd) {
+      emitRest(lenTicks, state, out);
+      noteOffset += lenTicks;
+      ticks -= lenTicks;
+      continue;
+    }
+    const bool sustainNext = gateEnd > start + static_cast<uint64_t>(lenTicks) * 256;
+    if (state.slurMode != sustainNext) {
+      write8(out, EVENT_TOGGLE_SLUR);
+      state.slurMode = sustainNext;
+    }
+    const uint64_t remainingGate = gateEnd - start;
+    const uint8_t rate = remainingGate >= static_cast<uint64_t>(lenTicks) * 256 ? 0 :
+        static_cast<uint8_t>(std::clamp<uint64_t>((remainingGate + lenTicks / 2) / lenTicks, 1, 255));
+    if (rate != state.durationRate) {
+      write8(out, EVENT_DURATION);
+      write8(out, rate);
+      state.durationRate = rate;
+    }
 
     if (useDotted) {
       write8(out, EVENT_DOTTED_NOTE_ON);
@@ -993,7 +1054,8 @@ void CapcomSnesWriter::emitNote(uint8_t key, uint32_t ticks, TrackState& state, 
     uint8_t noteEvent = (lenIndex << 5) | keyIndex;
     write8(out, noteEvent);
 
-    ticks -= std::min(ticks, lenTicks);
+    noteOffset += lenTicks;
+    ticks -= lenTicks;
   }
 }
 
@@ -1048,7 +1110,7 @@ uint8_t CapcomSnesWriter::getLengthIndex(uint32_t ticks, bool& useDotted, bool& 
 
   for (int i = 7; i >= 1; i--) {
     uint32_t len = 192 >> (7 - i);
-    if (len <= ticks) {
+    if (len <= ticks && ticks - len != 1) {
       if (len > bestLen) {
         bestLen = len;
         bestIndex = static_cast<uint8_t>(i);
@@ -1059,7 +1121,7 @@ uint8_t CapcomSnesWriter::getLengthIndex(uint32_t ticks, bool& useDotted, bool& 
 
     if (len % 2 == 0 && len < 128) {
       uint32_t dottedLen = len + len / 2;
-      if (dottedLen <= ticks && dottedLen > bestLen) {
+      if (dottedLen <= ticks && ticks - dottedLen != 1 && dottedLen > bestLen) {
         bestLen = dottedLen;
         bestIndex = static_cast<uint8_t>(i);
         bestDotted = true;
@@ -1068,7 +1130,7 @@ uint8_t CapcomSnesWriter::getLengthIndex(uint32_t ticks, bool& useDotted, bool& 
     }
 
     uint32_t tripletLen = len * 2 / 3;
-    if (tripletLen <= ticks && tripletLen > bestLen) {
+    if (tripletLen <= ticks && ticks - tripletLen != 1 && tripletLen > bestLen) {
       bestLen = tripletLen;
       bestIndex = static_cast<uint8_t>(i);
       bestDotted = false;

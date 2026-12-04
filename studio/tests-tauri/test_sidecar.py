@@ -46,12 +46,37 @@ class GoofTroopBoopE2E(unittest.TestCase):
         (ARTIFACTS / 'process-cleanup.json').unlink(missing_ok=True)
         (ARTIFACTS / 'console-visibility.json').unlink(missing_ok=True)
         (ARTIFACTS / 'browser-console.json').unlink(missing_ok=True)
+        (ARTIFACTS / 'startup-console-visibility.json').unlink(missing_ok=True)
+        from process_ownership import StartupConsoleMonitor
+        cls.startup_monitor = StartupConsoleMonitor(
+            lambda: windows(None, 'ConsoleWindowClass', 'msedgewebview2.exe'),
+            cls.before_console_windows).start()
+        cls.addClassCleanup(cls.finish_startup_monitor)
         cls.driver_log = (ARTIFACTS / "driver.log").open("w")
+        driver_environment = None
+        cls.restricted_environment = os.environ.get('GTB_TEST_RESTRICTED_APP_ENV') == '1'
+        if cls.restricted_environment:
+            import ctypes
+            from isolated_environment import isolated_environment
+            system32 = ctypes.create_unicode_buffer(32768)
+            size = ctypes.windll.kernel32.GetSystemDirectoryW(system32, len(system32))
+            if not size or size >= len(system32):
+                raise RuntimeError('OS directory unavailable for isolated app environment')
+            encoder = Path(os.environ.get('GTB_TEST_FFMPEG', '')).resolve(strict=True)
+            if not encoder.is_file():
+                raise RuntimeError('Explicit MP3 encoder missing for isolated app qualification')
+            driver_environment = isolated_environment(dict(os.environ), system32.value, str(encoder))
+            if os.environ.get('GTB_TEST_SOUNDBANK'):
+                bank = Path(os.environ['GTB_TEST_SOUNDBANK']).resolve(strict=True)
+                if not bank.is_file():
+                    raise RuntimeError('Explicit test soundbank missing')
+                driver_environment['GTB_SOUNDBANK'] = str(bank)
         cls.driver_process = subprocess.Popen(
             [tauri_driver, "--native-driver", edge_driver],
             stdout=cls.driver_log,
             stderr=subprocess.STDOUT,
             text=True,
+            env=driver_environment,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
         cls.addClassCleanup(cls.cleanup_driver)
@@ -80,12 +105,20 @@ class GoofTroopBoopE2E(unittest.TestCase):
         cls.wait = WebDriverWait(cls.driver, 15, ignored_exceptions=(StaleElementReferenceException,))
         # WebDriver may attach while the WebView is still about:blank. Never
         # refresh until Tauri's initial navigation and boot have completed.
-        cls.wait.until(lambda d: "soundbank.spc" in d.find_element(By.ID, "song-title").text)
+        cls.expected_startup_title = (
+            "No soundbank loaded" if os.environ.get('GTB_TEST_EXPECT_NO_BANK') == '1' else "soundbank.spc")
+        cls.wait.until(lambda d: cls.expected_startup_title in d.find_element(By.ID, "song-title").text)
+        cls.finish_startup_monitor()
         applications = [p for p in processes()
                         if str(p.get("ExecutablePath", "")).lower() == str(APP).lower()]
         if len(applications) != 1:
             raise AssertionError(f"Expected one process at {APP}, got {len(applications)}")
         cls.app_pid = applications[0]["ProcessId"]
+        if os.environ.get('GTB_TEST_BACKGROUND') == '1':
+            from native_windows import keep_offscreen
+            for hwnd in windows(cls.app_pid, title_contains='Goof Troop Boop'):
+                keep_offscreen(hwnd)
+
         from process_ownership import identity, observe
         snapshot = processes()
         roots = [p for p in snapshot if p['ProcessId'] in (cls.app_pid, cls.driver_process.pid)]
@@ -100,10 +133,22 @@ class GoofTroopBoopE2E(unittest.TestCase):
         if len(engines) != 1:
             raise AssertionError(f"Expected one app-owned engine, got {len(engines)}")
         engine_path = Path(engines[0]["ExecutablePath"]).resolve(strict=True)
+        if cls.restricted_environment and engine_path.parent != APP.parent / 'bin':
+            raise AssertionError('Isolated app did not launch its bundled engine')
         (ARTIFACTS / "application-manifest.json").write_text(json.dumps({
             "application": {"path": str(APP), "sha256": hashlib.sha256(APP.read_bytes()).hexdigest()},
             "engine": {"path": str(engine_path), "sha256": hashlib.sha256(engine_path.read_bytes()).hexdigest()},
-            "profile": PROFILE}, indent=2), encoding="utf-8")
+            "profile": PROFILE, "restrictedAppEnvironment": cls.restricted_environment,
+            "explicitExternalEncoder": cls.restricted_environment}, indent=2), encoding="utf-8")
+
+    @classmethod
+    def finish_startup_monitor(cls):
+        monitor = getattr(cls, 'startup_monitor', None)
+        if monitor is not None:
+            cls.startup_monitor = None
+            cls.startup_console_report = monitor.finish()
+            (ARTIFACTS / 'startup-console-visibility.json').write_text(
+                json.dumps(cls.startup_console_report, indent=2), encoding='utf-8')
 
     @classmethod
     def cleanup_driver(cls):
@@ -134,10 +179,24 @@ class GoofTroopBoopE2E(unittest.TestCase):
         # Never terminate a PID-derived tree: stale parent IDs may now belong
         # to unrelated applications. Report survivors without forced cleanup.
         deadline = time.monotonic() + 5
-        remaining = surviving(processes(), owned)
+        def verify_survivors():
+            from process_ownership import identity
+            snapshot = processes()
+            try:
+                return surviving(snapshot, owned)
+            except RuntimeError:
+                known_pids = {key[0] for key in owned}
+                unreadable = sorted(p['ProcessId'] for p in snapshot
+                                    if p.get('ProcessId') in known_pids and identity(p) is None)
+                (ARTIFACTS / "process-cleanup.json").write_text(json.dumps({
+                    "status": "unverified", "ownedPids": sorted(known_pids),
+                    "forcedPids": [], "remainingPids": None,
+                    "unreadablePids": unreadable}, indent=2), encoding="utf-8")
+                raise
+        remaining = verify_survivors()
         while remaining and time.monotonic() < deadline:
             time.sleep(.05)
-            remaining = surviving(processes(), owned)
+            remaining = verify_survivors()
         (ARTIFACTS / "process-cleanup.json").write_text(json.dumps({
             "application": str(APP), "ownedPids": sorted(key[0] for key in owned),
             "forcedPids": [], "remainingPids": remaining}, indent=2), encoding="utf-8")
@@ -145,13 +204,17 @@ class GoofTroopBoopE2E(unittest.TestCase):
             raise AssertionError(f"Test-owned processes survived cleanup: {remaining}")
 
     def setUp(self):
+        if os.environ.get('GTB_TEST_BACKGROUND') == '1':
+            from native_windows import windows, keep_offscreen
+            for hwnd in windows(self.app_pid, title_contains='Goof Troop Boop'):
+                keep_offscreen(hwnd)
         from native_windows import processes
         from process_ownership import observe
         type(self).owned_identities = observe(processes(), type(self).owned_identities)
         (ARTIFACTS / f"{self._testMethodName}.png").unlink(missing_ok=True)
         (ARTIFACTS / f"{self._testMethodName}.failure.txt").unlink(missing_ok=True)
         self.driver.refresh()
-        self.wait.until(lambda d: "soundbank.spc" in d.find_element(By.ID, "song-title").text)
+        self.wait.until(lambda d: self.expected_startup_title in d.find_element(By.ID, "song-title").text)
         self.driver.execute_script("""
           window.testCalls = []; window.testDialogs = []; window.testErrors = [];
           window.testConfirm = true;
@@ -181,6 +244,28 @@ class GoofTroopBoopE2E(unittest.TestCase):
     def element(self, selector):
         return self.driver.find_element(By.CSS_SELECTOR, selector)
 
+    def test_distribution_soundbank_startup(self):
+        missing = os.environ.get('GTB_TEST_EXPECT_NO_BANK') == '1'
+        if missing:
+            self.assertFalse((APP.parent / 'bin/soundbank.spc').exists())
+            self.assertEqual(self.element('#song-title').text, 'No soundbank loaded')
+            self.assertIn('GTB_SOUNDBANK', self.element('#status').text)
+            self.assertIn('your own compatible', self.element('#status').text)
+            self.assertFalse(self.request('state', expect_ok=False)['ok'], 'Missing bank must not load a hidden song')
+            self.assertFalse(self.request('new', expect_ok=False)['ok'], 'New must reject a missing template')
+            bank = Path(os.environ.get('GTB_TEST_INSPECTION_BANK', str(ROOT / 'src-tauri/bin/soundbank.spc')))
+            self.dialog("open", bank)
+            opened = self.wait_command("open", lambda: self.menu("act", "open"))
+            self.assertTrue(opened['ok'], 'Explicit SPC inspection must remain available')
+            self.assertTrue(any(track['noteCount'] for track in opened['state']['tracks']))
+            self.wait.until(lambda _: "soundbank.spc" in self.element('#song-title').text)
+            self.assertFalse((APP.parent / 'bin/soundbank.spc').exists())
+        else:
+            self.assertIn('soundbank.spc', self.element('#song-title').text)
+            self.assertTrue(self.request('state')['ok'])
+            self.assertTrue(self.request('new')['ok'], 'Supplied bank must enable New')
+        self.assertEqual(self.driver.execute_script('return window.testErrors'), [])
+
     def click(self, selector):
         for attempt in range(3):
             try:
@@ -198,13 +283,13 @@ class GoofTroopBoopE2E(unittest.TestCase):
         self.driver.execute_script("testDialogs.push({cmd:arguments[0],value:arguments[1]})",
                                    "plugin:dialog|" + kind, str(value) if isinstance(value, Path) else value)
 
-    def request(self, cmd, **params):
+    def request(self, cmd, expect_ok=True, **params):
         result = self.driver.execute_async_script("""
           const done = arguments[1];
           window.__TAURI__.core.invoke('engine_request', {request:arguments[0]})
             .then(done, e => done({ok:false,error:String(e)}));
         """, {"cmd": cmd, **params})
-        self.assertTrue(result.get("ok"), f"{cmd}: {result.get('error')}")
+        self.assertEqual(result.get("ok"), expect_ok, f"{cmd}: {result.get('error')}")
         return result
 
     def state(self):
@@ -353,6 +438,38 @@ class GoofTroopBoopE2E(unittest.TestCase):
         self.request("redo")
         self.assertEqual(self.request("exportAsm")["asm"], after)
 
+    def test_compatibility_selection_owned_rom_and_session_roundtrip(self):
+        self.new_song()
+        source = ('.base $0D20\ndw melody,stop,stop,stop,stop,stop,stop,stop\n'
+                  'stop: db $17\n'
+                  'melody: db $08,$00,$09,$04,$05,$02,$00,$06,$FF,$07,$7F,$19,$7F,$18,$C0\n'
+                  'repeat: db $81,$83,$85,$83,$16\ndw repeat\n')
+        self.request('importAsm', asm=source)
+        self.menu('act', 'compatibility')
+        self.change('#compat-mode', 'early-capcom-v1')
+        self.change('#compat-source', 'final-fight')
+        self.wait_command('setCompatibility', lambda: self.click('#compat-apply'))
+        early = dict(mode='early-capcom-v1', sourceProfile='final-fight', headerVolume=88, channelMode='stereo')
+        self.assertEqual(self.state()['compatibility'], early)
+        rom = Path(os.environ.get('GTB_TEST_ROM', str(ROOT.parents[1] / 'ROMs/Goof Troop (U) [!].smc')))
+        self.assertTrue(rom.is_file(), 'Provide the private ROM fixture')
+        before = hashlib.sha256(rom.read_bytes()).digest()
+        image = ARTIFACTS / 'compatibility-native.sfc'
+        saved = ARTIFACTS / 'compatibility-native.gtb'
+        self.request('exportRom', rom=str(rom), slot=16, path=str(image))
+        self.request('close')
+        state = self.request('openRom', path=str(image), slot=16)['state']
+        self.assertEqual(state['compatibility'], early)
+        self.assertTrue(state['compatibilityReservation'])
+        self.assertEqual(state['budget']['total'], 0x2be0)
+        self.request('setCompatibility', compatibility=dict(mode='stock'))
+        self.request('saveSession', path=str(saved))
+        restored = self.request('openSession', path=str(saved))['state']
+        self.assertEqual(restored['compatibility'], dict(mode='stock'))
+        self.assertTrue(restored['compatibilityReservation'])
+        self.assertEqual(restored['budget']['total'], 0x2be0)
+        self.assertEqual(hashlib.sha256(rom.read_bytes()).digest(), before)
+
     def test_settings_and_loops(self):
         self.new_song()
         self.add_tracker_note()
@@ -479,6 +596,28 @@ class GoofTroopBoopE2E(unittest.TestCase):
         self.assertEqual(self.notes(), expected)
         self.assertTrue(self.driver.title.startswith("•"))
 
+    def test_native_bundled_font_loaded(self):
+        self.driver.execute_script("""
+          window.testCanvasFonts = [];
+          const ctx = document.querySelector('#roll').getContext('2d');
+          window.testOriginalFillText = ctx.fillText;
+          ctx.fillText = function (...args) {
+            testCanvasFonts.push(this.font);
+            return testOriginalFillText.apply(this, args);
+          };
+        """)
+        self.click("#btn-zoomin")
+        result = self.driver.execute_script("""
+          document.querySelector('#roll').getContext('2d').fillText = testOriginalFillText;
+          return {
+            loaded: [...document.fonts].some(f => f.family.replace(/['\"]/g, '') === 'GTB Mono' && f.status === 'loaded'),
+            controls: [...document.querySelectorAll('body,button,input,select,textarea')]
+              .every(el => getComputedStyle(el).fontFamily.includes('GTB Mono')),
+            canvas: testCanvasFonts.length > 0 && testCanvasFonts.every(font => font.includes('GTB Mono'))
+          };
+        """)
+        self.assertEqual(result, dict(loaded=True, controls=True, canvas=True))
+
     def test_native_file_dialog_cancel_and_dirty_close_rejection(self):
         from native_windows import wait_dialog, click_dialog_button, request_close, windows
         self.new_song()
@@ -487,7 +626,10 @@ class GoofTroopBoopE2E(unittest.TestCase):
         self.driver.execute_script("window.testNativeDialogs=true")
         for action in ["open", "save"]:
             self.menu("act", action)
-            dialog = wait_dialog(self.app_pid)
+            try:
+                dialog = wait_dialog(self.app_pid)
+            except AssertionError as error:
+                raise AssertionError(f"Native {action} dialog did not appear") from error
             click_dialog_button(dialog, 2)  # IDCANCEL
             self.wait.until(lambda _: not windows(self.app_pid, "#32770"))
             self.assertEqual(self.notes(), expected)
@@ -561,6 +703,83 @@ class GoofTroopBoopE2E(unittest.TestCase):
         self.wait_command("setInstrument", lambda: self.canvas_click(213,275))
         self.assertEqual([n["program"] for n in sounding()], [5,5])
 
+    def test_note_preview_decodes_and_releases_owned_file(self):
+        self.new_song()
+        self.add_tracker_note()
+        self.select_tracker_note()
+        for _ in range(5):
+            rendered = self.wait_command('renderNote', lambda: self.click('#btn-note-prev'))
+            released = self.wait.until(lambda _: self.driver.execute_script(
+                "return testCalls.find(x=>x.request.cmd==='releaseRender' && x.request.path===arguments[0])",
+                rendered['wav']))
+            self.assertTrue(released['result']['ok'])
+            path = Path(rendered['wav'])
+            self.assertFalse(path.exists(), 'Decoded preview file survived release')
+            self.assertNotIn('preview failed', self.element('#status').text.lower())
+        self.assertEqual(self.driver.execute_script('return testErrors'), [])
+
+    def test_preview_stop_during_native_decode_releases_without_starting(self):
+        self._check_stop_during_decode('renderNote', '#btn-note-prev')
+
+    def test_song_stop_during_native_decode_releases_without_starting(self):
+        self._check_stop_during_decode('render', '#btn-play')
+
+    def test_song_new_during_native_decode_releases_without_starting(self):
+        self._check_stop_during_decode('render', '#btn-play', 'new')
+
+    def test_song_open_during_native_decode_releases_without_starting(self):
+        self._check_stop_during_decode('render', '#btn-play', 'open')
+
+    def _check_stop_during_decode(self, command, button, action='stop'):
+        self.new_song()
+        self.add_tracker_note()
+        self.select_tracker_note()
+        reopen = self.save_session('pending-decode-reopen.gtb') if action == 'open' else None
+        self.wait.until(lambda _: self.driver.execute_script("""
+          return testCalls.filter(x=>x.request.cmd==='renderNote').every(x=>
+            testCalls.some(y=>y.request.cmd==='releaseRender' && y.request.path===x.result.wav));
+        """))
+        self.click('#btn-stop')
+        self.driver.execute_script("""
+          window.testPreviewStarts=0;
+          window.testOriginalDecode=AudioContext.prototype.decodeAudioData;
+          window.testOriginalStart=AudioBufferSourceNode.prototype.start;
+          AudioContext.prototype.decodeAudioData=function(data) {
+            const decoded=testOriginalDecode.call(this,data);
+            return new Promise((resolve,reject)=>{
+              decoded.catch(reject);
+              window.testFinishPreview=()=>decoded.then(resolve,reject);
+            });
+          };
+          AudioBufferSourceNode.prototype.start=function(...args) {
+            ++testPreviewStarts; return testOriginalStart.apply(this,args);
+          };
+        """)
+        try:
+            rendered = self.wait_command(command, lambda: self.click(button))
+            self.wait.until(lambda _: self.driver.execute_script("return typeof testFinishPreview==='function'"))
+            if action == 'new':
+                self.new_song()
+            elif action == 'open':
+                self.dialog('open', reopen)
+                self.wait_command('openSession', lambda: self.menu('act', 'open'))
+            else:
+                self.click('#btn-stop')
+            self.driver.execute_script("testFinishPreview()")
+            released = self.wait.until(lambda _: self.driver.execute_script(
+                "return testCalls.find(x=>x.request.cmd==='releaseRender' && x.request.path===arguments[0])",
+                rendered['wav']))
+            self.assertTrue(released['result']['ok'])
+            self.assertFalse(Path(rendered['wav']).exists())
+            self.assertEqual(self.driver.execute_script('return testPreviewStarts'), 0)
+            self.assertEqual(self.driver.execute_script('return testErrors'), [])
+        finally:
+            self.driver.execute_script("""
+              AudioContext.prototype.decodeAudioData=testOriginalDecode;
+              AudioBufferSourceNode.prototype.start=testOriginalStart;
+              delete window.testFinishPreview;
+            """)
+
     def test_ghost_session_cancel_legalize_discard_and_restore(self):
         # Editor extras can contain rejected notes: use a deliberately invalid
         # track so retry must reject, independently of optimizer improvements.
@@ -584,10 +803,116 @@ class GoofTroopBoopE2E(unittest.TestCase):
         self.key("z")
         self.assertIn("Restored 1 ghost",self.element("#status").text)
         restored=self.save_session("ghost-restored.gtb")
-        self.assertEqual(self.request("openSession",path=str(restored))["extra"]["ghosts"],[ghost])
+        restored_ghosts = self.request("openSession",path=str(restored))["extra"]["ghosts"]
+        self.assertEqual(len(restored_ghosts), 1)
+        self.assertEqual({k: v for k, v in restored_ghosts[0].items() if k != "reason"},
+                         {k: v for k, v in ghost.items() if k != "reason"})
+        self.assertIn("track", restored_ghosts[0]["reason"].lower())
         self.new_song()
         cleared=self.save_session("ghost-cleared.gtb")
         self.assertEqual(self.request("openSession",path=str(cleared))["extra"]["ghosts"],[])
+
+    def test_saved_timing_boundary_ghosts_report_current_placement_failure(self):
+        # Original synthetic sequence: both reported silent-span structures,
+        # without the tester's song, SPC bytes, paths or personal metadata.
+        self.new_song()
+        source = ('.base $0D20\ndw end,end,end,end,end,end,end,melody\n'
+                  'melody: db $08,5,$09,5,$06,$C0,'
+                  '$20,$00,$20,$40,$00,$20,$20,$09,4,$02,$40,$69,$17\nend: db $17\n')
+        self.request('importAsm', asm=source)
+        ghosts = [dict(track=0, tick=0, pitch=61, len=12, reason='old allocation error'),
+                  dict(track=0, tick=12, pitch=59, len=12, reason='old allocation error'),
+                  dict(track=99, tick=24, pitch=60, len=12, reason='old allocation error')]
+        seed = ARTIFACTS / 'timing-boundary-ghost-seed.gtb'
+        self.request('saveSession', path=str(seed), extra=dict(ghosts=ghosts))
+        self.dialog('open', seed)
+        self.wait_command('openSession', lambda: self.menu('act', 'open'))
+        before = self.request('exportAsm')['asm']
+        anchors = [(n['tick'], n['pitch'], n['len'], n['dur'])
+                   for n in self.notes() if n['tick'] >= 24]
+        self.driver.execute_script('''
+          window.testConfirmMessages=[];
+          window.confirm = message => {testConfirmMessages.push(message); return false;};
+        ''')
+        self.optimize()
+        self.wait.until(lambda _: 'ghost(s) kept' in self.element('#status').text)
+        prompts = self.driver.execute_script('return testConfirmMessages')
+        self.assertEqual(len(prompts), 1)
+        self.assertIn('still cannot be placed', prompts[0])
+        self.assertIn('track', prompts[0].lower())
+        self.assertNotIn("still don't fit the song's byte budget", prompts[0])
+        self.assertNotEqual(self.request('exportAsm')['asm'], before)
+        sounding = self.notes()
+        self.assertEqual([(n['tick'], n['pitch'], n['len'], n['dur'])
+                          for n in sounding if n['tick'] >= 24], anchors)
+        inserted = [n for n in sounding if n['tick'] == 0]
+        self.assertEqual(len(inserted), 1)
+        self.assertEqual((inserted[0]['pitch'], inserted[0]['len']), (61, 12))
+        octave_inserted = [n for n in sounding if n['tick'] == 12]
+        self.assertEqual(len(octave_inserted), 1)
+        self.assertEqual((octave_inserted[0]['pitch'], octave_inserted[0]['len'],
+                          octave_inserted[0]['dur']), (59, 12, 9))
+        saved = self.save_session('timing-boundary-ghost-updated.gtb')
+        current = self.request('openSession', path=str(saved))['extra']['ghosts']
+        self.assertEqual(len(current), 1)
+        for original, updated in zip(ghosts[2:], current):
+            self.assertEqual({k: v for k, v in updated.items() if k != 'reason'},
+                             {k: v for k, v in original.items() if k != 'reason'})
+            self.assertIn('track', updated['reason'].lower())
+        self.assertEqual(self.driver.execute_script('return testErrors'), [])
+
+    def test_lfo_slur_boundary_ghost_reclaims_with_exact_history(self):
+        self.new_song()
+        source = ('.base $0D20\ndw end,end,end,end,end,end,end,melody\n'
+                  'melody: db $08,5,$09,5,$06,$C0,$01,$60,$1A,0,8,$01,$60,$69,$17\nend: db $17\n')
+        self.request('importAsm', asm=source)
+        seed = ARTIFACTS / 'lfo-slur-ghost-seed.gtb'
+        ghost = dict(track=0, tick=0, pitch=61, len=24, reason='old control boundary rejection')
+        self.request('saveSession', path=str(seed), extra=dict(ghosts=[ghost]))
+        self.dialog('open', seed)
+        self.wait_command('openSession', lambda: self.menu('act', 'open'))
+        before = self.request('exportAsm')['asm']
+        self.optimize()
+        self.wait.until(lambda _: any(n['tick'] == 0 for n in self.notes()))
+        after = self.request('exportAsm')['asm']
+        self.assertNotEqual(before, after)
+        self.assertEqual([(n['tick'], n['pitch'], n['len'], n['dur']) for n in self.notes()],
+                         [(0, 61, 24, 24), (24, 68, 12, 9)])
+        self.wait_command('undo', lambda: self.key('z'))
+        self.assertEqual(self.request('exportAsm')['asm'], before)
+        self.wait_command('redo', lambda: self.key('z', shift=True))
+        self.assertEqual(self.request('exportAsm')['asm'], after)
+        saved = self.save_session('lfo-slur-ghost-reclaimed.gtb')
+        reopened = self.request('openSession', path=str(saved))
+        self.assertEqual(reopened['extra']['ghosts'], [])
+        self.assertEqual(self.request('exportAsm')['asm'], after)
+        self.assertEqual(self.driver.execute_script('return testErrors'), [])
+
+    def test_group_and_track_instrument_swap(self):
+        self.new_song()
+        self.click("#btn-add")
+        self.wait_command("insertNote",lambda:self.canvas_drag(114,227,24,0))
+        self.wait_command("insertNote",lambda:self.canvas_drag(210,275,24,0))
+        self.click("#btn-add")
+        sounding=lambda:[n for t in self.state()["tracks"] for n in t["notes"] if not n["rest"]]
+        before=self.request("exportAsm")["asm"]
+        # marquee both notes: one dropdown sets the instrument of the whole group
+        self.canvas_drag(102,203,144,96)
+        self.wait.until(lambda _: "2 notes selected" in self.element("#inspector").text.lower())
+        self.wait_command("setInstrument",lambda:self.change("#in-group-prog",5))
+        self.assertEqual([n["program"] for n in sounding()],[5,5])
+        self.wait.until(lambda _: "Applied" in self.element("#status").text)
+        self.wait_command("undo",lambda:self.key("z"))
+        self.assertEqual(self.request("exportAsm")["asm"],before)
+        # right-click the channel: its "every note" picker takes focus and applies to the track
+        self.driver.execute_script(
+            "document.querySelector('#channels .chan.active').dispatchEvent("
+            "new MouseEvent('contextmenu',{bubbles:true,cancelable:true}))")
+        self.wait.until(lambda d: d.execute_script("return document.activeElement && document.activeElement.id")=="track-all-prog")
+        self.wait_command("setInstrument",lambda:self.change("#track-all-prog",7))
+        self.assertEqual([n["program"] for n in sounding()],[7,7])
+        self.wait_command("undo",lambda:self.key("z"))
+        self.assertEqual(self.request("exportAsm")["asm"],before)
 
     def test_group_drag_marks_saved_session_dirty(self):
         self.new_song()
@@ -953,6 +1278,12 @@ class GoofTroopBoopE2E(unittest.TestCase):
         from native_windows import windows
         unexpected = set(windows(None, 'ConsoleWindowClass', 'msedgewebview2.exe')) - self.before_console_windows
         visible_app = windows(self.app_pid, title_contains='Goof Troop Boop')
+        if os.environ.get('GTB_TEST_BACKGROUND') == '1':
+            from native_windows import window_bounds
+            bounds = [window_bounds(hwnd) for hwnd in visible_app]
+            self.assertTrue(bounds and all(row['right'] < 0 and row['bottom'] < 0 for row in bounds),
+                            'Background native tests must keep the editor offscreen')
+
         entries = self.driver.execute('getLog', {'type': 'browser'})['value']
         (ARTIFACTS / 'browser-console.json').write_text(json.dumps(entries), encoding='utf-8')
         (ARTIFACTS / 'console-visibility.json').write_text(json.dumps({
@@ -960,7 +1291,22 @@ class GoofTroopBoopE2E(unittest.TestCase):
             'scope': 'window state at native assertion; not a frame-by-frame startup recording',
             'browserLogCaptured': True, 'nativeChromiumLogging': False}), encoding='utf-8')
         self.assertTrue(visible_app, 'The real editor must remain visible during UI tests')
+        self.assertTrue(self.startup_console_report['verified'], 'Startup monitor did not complete reliably')
+        self.assertEqual(self.startup_console_report['newWebViewConsoleWindows'], 0,
+                         'A WebView2 diagnostic console appeared during sampled startup')
         self.assertFalse(unexpected, 'A new WebView2 diagnostic console is visible')
+
+    def test_native_window_is_per_monitor_dpi_aware(self):
+        from native_windows import windows, window_dpi
+        targets = windows(self.app_pid, title_contains='Goof Troop Boop')
+        self.assertTrue(targets, 'The actual editor window must be present')
+        observations = [window_dpi(hwnd, self.app_pid) for hwnd in targets]
+        (ARTIFACTS / 'window-dpi.json').write_text(json.dumps({
+            'windows': observations,
+            'scope': 'actual test-owned editor window; not WebView child-process diagnostics '
+                     'or cross-monitor scaling certification'}, indent=2), encoding='utf-8')
+        self.assertTrue(all(row['awareness'] == 2 and row['perMonitorV2'] for row in observations),
+                        'Editor window must have Per-Monitor V2 awareness')
 
     def engine_pid(self):
         from native_windows import processes
