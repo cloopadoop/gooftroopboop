@@ -59,6 +59,7 @@ test.beforeEach(async ({ page }) => {
     let dirty = false, romContext = null, lastPath = null, ghosts = [], ghostTrash = [];
     const roll = {setGhosts() {}};
     const FILTERS = {asm: [], rom: []};
+    async function ensureSoundBank() { return true; }
     function afterSongLoad(message) { $("song-title").textContent = state.source; status(message); }
     window.asmCalls = [];
     window.asmFailImport = false;

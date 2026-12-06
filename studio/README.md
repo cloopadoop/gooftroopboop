@@ -78,17 +78,21 @@ rejected rather than being guessed.
 Install dependencies with `npm ci`. `npm run dev` opens a read-only browser
 preview. The desktop build requires the C++ engine, Qt Core and the VC++
 runtime DLLs in `src-tauri/bin/` (`populate-sidecars.cmd` copies exactly that
-set). Soundbanks are not staged by that helper; select your own compatible
-SPC at runtime through `GTB_SOUNDBANK`. A separate Studio checkout must set
+set). Soundbanks are not staged by that helper; the app builds one from your
+ROM on first run (see below), or set `GTB_SOUNDBANK` to a compatible SPC. A separate Studio checkout must set
 `GTB_ENGINE_BIN` to the compiled engine directory (including its `Release` CLI).
 Run `npm run tauri build -- --no-bundle` to build the desktop executable.
 
 ## Portable distribution
 
-Portable packages and installers do not include a game soundbank. Supply your
-own compatible `soundbank.spc` in the executable's `bin/` directory, or set
-`GTB_SOUNDBANK` to its full path. Keep ROMs, music packs and saved projects
-separate from the application package.
+Portable packages and installers do not include a game soundbank. On first
+run the app asks for your own Goof Troop (USA) ROM and builds the instrument
+sounds (driver, samples and instrument tables) from it. Opening a Goof Troop
+ROM does the same silently. The result is saved to
+`%APPDATA%\Goof Troop Boop\soundbank.spc`, so later versions reuse it without
+asking. File → Sound bank from ROM… rebuilds it. A `soundbank.spc` in the
+executable's `bin/` directory, or `GTB_SOUNDBANK`, still takes precedence.
+Keep ROMs, music packs and saved projects separate from the application package.
 
 If no bank is supplied, startup explains how to provide one. File > Open can
 still inspect an SPC; New requires a compatible bank template.

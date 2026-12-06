@@ -106,7 +106,7 @@ class GoofTroopBoopE2E(unittest.TestCase):
         # WebDriver may attach while the WebView is still about:blank. Never
         # refresh until Tauri's initial navigation and boot have completed.
         cls.expected_startup_title = (
-            "No soundbank loaded" if os.environ.get('GTB_TEST_EXPECT_NO_BANK') == '1' else "soundbank.spc")
+            "No sound bank yet" if os.environ.get('GTB_TEST_EXPECT_NO_BANK') == '1' else "soundbank.spc")
         cls.wait.until(lambda d: cls.expected_startup_title in d.find_element(By.ID, "song-title").text)
         cls.finish_startup_monitor()
         applications = [p for p in processes()
@@ -248,9 +248,12 @@ class GoofTroopBoopE2E(unittest.TestCase):
         missing = os.environ.get('GTB_TEST_EXPECT_NO_BANK') == '1'
         if missing:
             self.assertFalse((APP.parent / 'bin/soundbank.spc').exists())
-            self.assertEqual(self.element('#song-title').text, 'No soundbank loaded')
-            self.assertIn('GTB_SOUNDBANK', self.element('#status').text)
-            self.assertIn('your own compatible', self.element('#status').text)
+            self.assertEqual(self.element('#song-title').text, 'No sound bank yet')
+            # First run asks for the user's ROM; declining leaves a pointer to the menu.
+            self.wait.until(lambda _: self.element('#bank-choose').is_displayed())
+            self.assertIn('Goof Troop (USA) ROM', self.element('#bank-msg').text)
+            self.click('#bank-cancel')
+            self.assertIn('Sound bank from ROM', self.element('#status').text)
             self.assertFalse(self.request('state', expect_ok=False)['ok'], 'Missing bank must not load a hidden song')
             self.assertFalse(self.request('new', expect_ok=False)['ok'], 'New must reject a missing template')
             bank = Path(os.environ.get('GTB_TEST_INSPECTION_BANK', str(ROOT / 'src-tauri/bin/soundbank.spc')))
@@ -260,6 +263,19 @@ class GoofTroopBoopE2E(unittest.TestCase):
             self.assertTrue(any(track['noteCount'] for track in opened['state']['tracks']))
             self.wait.until(lambda _: "soundbank.spc" in self.element('#song-title').text)
             self.assertFalse((APP.parent / 'bin/soundbank.spc').exists())
+            rom = os.environ.get('GTB_TEST_ROM')
+            if rom:
+                # Extract from the user's ROM into %APPDATA%\Goof Troop Boop.
+                saved = Path(os.environ['APPDATA']) / 'Goof Troop Boop' / 'soundbank.spc'
+                self.assertFalse(saved.exists(), 'test APPDATA must start without a bank')
+                self.menu("act", "soundbank")
+                self.dialog("open", rom)
+                self.wait_command("extractSoundBank", lambda: self.click('#bank-choose'))
+                self.assertTrue(saved.is_file())
+                status = self.request('soundBankStatus')
+                self.assertTrue(status['available'])
+                self.assertEqual(Path(status['path']), saved)
+                self.assertTrue(self.request('new')['ok'], 'New works once the bank is extracted')
         else:
             self.assertIn('soundbank.spc', self.element('#song-title').text)
             self.assertTrue(self.request('state')['ok'])
@@ -541,6 +557,26 @@ class GoofTroopBoopE2E(unittest.TestCase):
                         self.click("#asm-ok")
                 self.wait_command(imp, import_action)
                 self.assertEqual([(n["tick"], n["pitch"], n["len"]) for n in self.notes()], expected)
+
+    def test_play_survives_repeat_clicks_and_edits_during_render(self):
+        # 0.1.2-beta.1: a second Play click (or any edit) during a render
+        # cancelled it and left "Rendering audio…" on screen forever.
+        playing = lambda _: self.element("#btn-play").text == "⏸"
+        self.click("#btn-stop")
+        self.click(".chan:nth-of-type(3) [data-act='mute']")  # audio is now stale
+        self.click("#btn-play")
+        self.click("#btn-play")
+        self.wait.until(playing)
+        self.click(".chan:nth-of-type(3) [data-act='mute']")
+        self.click("#btn-stop")
+        self.click(".chan:nth-of-type(1) [data-act='mute']")
+        self.click("#btn-play")
+        self.click(".chan:nth-of-type(2) [data-act='mute']")
+        self.wait.until(playing)
+        self.assertNotEqual(self.element("#status").text, "Rendering audio…")
+        self.click("#btn-stop")
+        self.click(".chan:nth-of-type(1) [data-act='mute']")
+        self.click(".chan:nth-of-type(2) [data-act='mute']")
 
     def test_transport_seek_mute_solo_and_audio_export(self):
         import wave

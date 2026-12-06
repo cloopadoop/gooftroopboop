@@ -232,6 +232,22 @@ export class PianoRoll {
     return null;
   }
   private gridTop() { return HEADER_H + this.laneH(); }
+  // Lowest row shown: C0, or lower when the song has notes below it (low drum
+  // notes from MIDI imports), so every note can be scrolled to.
+  private lowPitch(): number {
+    let low = MIN_PITCH;
+    for (const tr of this.state?.tracks ?? []) {
+      for (const n of tr.notes) {
+        if (!n.rest && n.pitch < low) low = n.pitch;
+      }
+    }
+    return Math.max(0, low);
+  }
+  // Rows MAX_PITCH..lowPitch inclusive must fit above the bottom overview strip.
+  private maxScrollY(): number {
+    const rows = MAX_PITCH - this.lowPitch() + 1;
+    return Math.max(0, rows * this.semiH - (this.H() - this.gridTop() - SCROLL_H));
+  }
   private yForPitch(p: number) { return this.gridTop() + (MAX_PITCH - p) * this.semiH - this.scrollY; }
   private pitchForY(y: number) { return Math.round(MAX_PITCH - (y - this.gridTop() + this.scrollY) / this.semiH); }
   private xForTick(t: number) { return KEY_W + t * this.pxPerTick - this.scrollX; }
@@ -260,8 +276,7 @@ export class PianoRoll {
     } else {
       // trackpads report horizontal pans as deltaX; honor both axes
       if (e.deltaX) this.scrollX = clamp(this.scrollX + e.deltaX, 0, maxX);
-      const maxY = Math.max(0, (MAX_PITCH - MIN_PITCH) * this.semiH - (this.H() - this.gridTop()));
-      this.scrollY = clamp(this.scrollY + e.deltaY, 0, maxY);
+      this.scrollY = clamp(this.scrollY + e.deltaY, 0, this.maxScrollY());
     }
     this.draw();
   }
@@ -543,6 +558,7 @@ export class PianoRoll {
 
   private draw() {
     const ctx = this.ctx, W = this.W(), H = this.H();
+    this.scrollY = Math.min(this.scrollY, this.maxScrollY());
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
     ctx.clearRect(0, 0, W, H);
@@ -550,7 +566,7 @@ export class PianoRoll {
 
     const gridTop = this.gridTop();
     // pitch rows
-    for (let p = MIN_PITCH; p <= MAX_PITCH; p++) {
+    for (let p = this.lowPitch(); p <= MAX_PITCH; p++) {
       const y = this.yForPitch(p);
       if (y + this.semiH < gridTop || y > H) continue;
       const black = [1, 3, 6, 8, 10].includes(((p % 12) + 12) % 12);
@@ -857,7 +873,7 @@ export class PianoRoll {
       ctx.fillStyle = "#8a93a8";
       ctx.fillText((this.lanesOpen[lane.key] ? "▾ " : "▸ ") + lane.key, 8, y0 + lane.h / 2);
     }
-    for (let p = MIN_PITCH; p <= MAX_PITCH; p++) {
+    for (let p = this.lowPitch(); p <= MAX_PITCH; p++) {
       const y = this.yForPitch(p);
       if (y + this.semiH < this.gridTop() || y > H) continue;
       const black = [1, 3, 6, 8, 10].includes(((p % 12) + 12) % 12);

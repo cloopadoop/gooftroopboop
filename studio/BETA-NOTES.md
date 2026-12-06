@@ -1,8 +1,17 @@
-# Goof Troop Boop 0.1.2-beta.1 — Tester Notes
+# Goof Troop Boop 0.1.2-beta.2 — Tester Notes
 
 What this is: a piano-roll editor for Goof Troop's (SNES, Capcom) music.
 Open a stock song dump (.spc), a saved session (.gtb), or start from
 scratch; edit on the roll; export SPC / ROM / ASM / MIDI / WAV / MP3.
+
+## Changes since 0.1.2-beta.1
+
+- First run asks for your own Goof Troop (USA) ROM and builds the instrument
+  sounds from it. They are saved in %APPDATA%\Goof Troop Boop, so later versions
+  reuse them. File > Sound bank from ROM rebuilds them; opening a Goof Troop ROM
+  sets them up automatically.
+- Pressing Play again or editing while audio renders no longer stalls playback.
+- The piano roll scrolls down to the lowest notes.
 
 ## Changes since 0.1.1
 

@@ -16,7 +16,8 @@ with a C++ sequence engine and SPC audio renderer.
 - Keep over-budget edits as ghost notes for later adjustment.
 
 Use your own compatible input files. ROMs, SPC soundbanks, and audio conversion
-executables are not supplied with the source distribution.
+executables are not supplied with the source distribution. The desktop app
+builds its instrument sounds from your own Goof Troop (USA) ROM on first run.
 
 File → Sound compatibility offers an experimental, explicit early Capcom
 playback mode for reviewed Final Fight or U.N. Squadron sequence data. Choose

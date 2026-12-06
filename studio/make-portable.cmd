@@ -100,7 +100,8 @@ call :copy "%GTB_APP_SOURCE_ARCHIVE%" "%OUT%\gooftroopboop-source.zip"
 call :copy "%GTB_QT_SOURCE_ARCHIVE%" "%OUT%\qtbase-source.tar.gz"
 if not "%MISSING%"=="0" goto :fail
 (
-  echo Supply your own compatible soundbank.spc in the bin folder before running "Goof Troop Boop.exe".
+  echo On first run the app asks for your own Goof Troop ^(USA^) ROM and builds the instrument sounds from it.
+  echo They are saved in %%APPDATA%%\Goof Troop Boop, so later versions reuse them.
   echo No game soundbank, ROM, tester project or music pack is included.
   echo.
   echo MP3 export needs ffmpeg: install it on PATH or drop ffmpeg.exe into the bin folder.

@@ -270,7 +270,9 @@ let addMode = false;
 
 // Every song/mix change goes through here so an in-flight render can tell it
 // is stale (see ensureRendered).
-function invalidateRender() { renderDirty = true; renderGen++; cancelPendingPlayback(); }
+// An edit during a render makes that render stale; a pending Play then renders
+// again (startPlayback) instead of being dropped.
+function invalidateRender() { renderDirty = true; renderGen++; }
 
 const $ = (id: string) => document.getElementById(id)!;
 
@@ -506,22 +508,30 @@ const roll = new PianoRoll($("roll") as HTMLCanvasElement, {
   },
 });
 
+async function loadDefaultSong() {
+  state = await engine.open("");
+  songSource = { cmd: "open", params: { path: "" } };
+  activeTrack = state.tracks.find((t) => t.noteCount > 0)?.index ?? 0;
+  render();
+  status(engine.readOnly ? "Preview mode (read-only) — launch the app for editing & playback" : "Ready");
+}
+
 async function boot() {
   try {
     const fonts = await document.fonts.load('13px "GTB Mono"');
     if (!fonts.length) throw new Error("Bundled font unavailable");
-    state = await engine.open("");
-    songSource = { cmd: "open", params: { path: "" } };
-    activeTrack = state.tracks.find((t) => t.noteCount > 0)?.index ?? 0;
-    render();
-    status(engine.readOnly ? "Preview mode (read-only) — launch the app for editing & playback" : "Ready");
-  } catch (e) {
-    if ((e as Error).message === "cannot open file") {
-      $("song-title").textContent = "No soundbank loaded";
-      status("Supply your own compatible soundbank.spc in bin/, or set GTB_SOUNDBANK, then restart. Open can still inspect an SPC.");
-    } else {
-      $("song-title").textContent = "Failed to load: " + (e as Error).message;
+    try {
+      await loadDefaultSong();
+    } catch (e) {
+      if ((e as Error).message !== "cannot open file") throw e;
+      // No sound bank yet: build one from the user's ROM (once, kept for
+      // every later version), or carry on without one.
+      $("song-title").textContent = "No sound bank yet";
+      status("Choose File ▸ Sound bank from ROM… to set up instrument sounds. Open can still inspect an SPC.");
+      if (await soundBankDialog("first-run")) await loadDefaultSong();
     }
+  } catch (e) {
+    $("song-title").textContent = "Failed to load: " + (e as Error).message;
   }
   wireGlobal();
 }
@@ -861,6 +871,7 @@ function cancelPendingPlayback() {
 }
 
 function stopPlayback() {
+  if (playbackPending) status("Ready");
   cancelPendingPlayback();
   audio.stop();
   ($("btn-play") as HTMLButtonElement).textContent = "▶";
@@ -902,7 +913,15 @@ async function startPlayback(fromSec = 0) {
   const request = ++playbackGen;
   playbackPending = true;
   try {
-    if (!(await ensureRendered(request)) || request !== playbackGen) return;
+    // Re-render while edits keep landing mid-render; stop only when this Play
+    // was cancelled (Stop, a newer Play, a song load) or the render failed.
+    for (;;) {
+      const gen = renderGen;
+      const ok = await ensureRendered(request);
+      if (request !== playbackGen) return;
+      if (ok) break;
+      if (gen === renderGen) return;  // a real failure, already reported
+    }
     audio.play(fromSec);
     ($("btn-play") as HTMLButtonElement).textContent = "⏸";
   } finally {
@@ -943,7 +962,9 @@ audio.onEnded = () => {
 };
 
 function togglePlay() {
-  if (playbackPending && !audio.isPlaying) { stopPlayback(); return; }
+  // A second click while the audio renders must not cancel it (that left
+  // "Rendering audio…" up forever); Stop is the way to cancel.
+  if (playbackPending && !audio.isPlaying) { status("Still rendering audio…"); return; }
   if (playbackPending) cancelPendingPlayback();
   if (audio.isPlaying) {
     audio.pause();
@@ -1024,6 +1045,9 @@ function wireGlobal() {
         else if (act === "save") saveAs();
         else if (act === "new") newSong();
         else if (act === "compatibility") compatibilityDialog();
+        else if (act === "soundbank") {
+          soundBankDialog("manual").then((ok) => { if (ok && !state) loadDefaultSong().catch(() => {}); });
+        }
         else if (act === "quit") quitApp();
       }));
     menu.querySelectorAll("[data-imp]").forEach((b) =>
@@ -1354,6 +1378,56 @@ function optimizeDialog(): Promise<{ compact: boolean; merge: boolean } | null> 
 }
 
 // Placing a note past the song's loop point: does it join the loop or end it?
+// The instrument sounds (driver + samples) come from the user's own Goof Troop
+// ROM: the engine extracts them once into the per-user app data folder, where
+// every later version of the editor finds them.
+const SOUND_BANK_TEXT: Record<string, string> = {
+  "first-run": "Goof Troop Boop builds its instrument sounds from your own Goof Troop (USA) ROM. "
+    + "Choose it once; the sounds are saved and every future version of the editor uses them.",
+  import: "Importing needs the game's instrument sounds, which come from your own Goof Troop (USA) ROM. "
+    + "Choose it once; the sounds are saved for future versions too.",
+  manual: "Rebuild the instrument sounds from a Goof Troop (USA) ROM. The saved copy is replaced.",
+};
+
+function soundBankDialog(reason: "first-run" | "import" | "manual"): Promise<boolean> {
+  return new Promise((resolve) => {
+    const back = $("modal-back"), modal = $("modal");
+    modal.innerHTML = `<h3>Instrument sounds</h3>
+      <div class="modal-sub" id="bank-msg">${escapeHtml(SOUND_BANK_TEXT[reason])}</div>
+      <div class="row-btns">
+        <button id="bank-choose">Choose ROM…</button>
+        <button id="bank-cancel" class="modal-cancel">Not now</button>
+      </div>`;
+    const done = (ok: boolean) => { back.classList.remove("show"); resolve(ok); };
+    $("bank-cancel").addEventListener("click", () => done(false));
+    $("bank-choose").addEventListener("click", async () => {
+      const rom = await engine.openDialog(FILTERS.rom);
+      if (!rom) return;
+      $("bank-msg").textContent = "Extracting instrument sounds…";
+      try {
+        const r = await engine.request("extractSoundBank", { rom });
+        status(`Instrument sounds saved to ${r.path}`);
+        done(true);
+      } catch (e) {
+        $("bank-msg").textContent = `That ROM didn't work: ${(e as Error).message}. `
+          + "Choose an unmodified Goof Troop (USA) ROM.";
+      }
+    });
+    back.classList.add("show");
+  });
+}
+
+// True when a sound bank is available (asking for a ROM if not).
+async function ensureSoundBank(): Promise<boolean> {
+  let status: Record<string, unknown>;
+  try {
+    status = await engine.request("soundBankStatus");
+  } catch {
+    return true;  // preview mode or an older engine: let the command report it
+  }
+  return !!status.available || await soundBankDialog("import");
+}
+
 function loopPlacementDialog(): Promise<"inside" | "outside" | null> {
   return new Promise((resolve) => {
     const back = $("modal-back"), modal = $("modal");
@@ -1530,6 +1604,7 @@ function pickRomSlot(slots: { slot: number; size: number }[], needBytes: number 
 }
 
 async function doImport(fmt: string) {
+  if ((fmt === "midi" || fmt === "asm") && !(await ensureSoundBank())) return;
   if (dirty && !confirm("You have unsaved changes. Import another song anyway?")) return;
   try {
     const path = await engine.openDialog(FILTERS[fmt]);

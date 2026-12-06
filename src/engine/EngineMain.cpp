@@ -1407,15 +1407,36 @@ std::filesystem::path exeDir() {
   return std::filesystem::current_path();
 }
 
+// Sound bank extracted from the user's own ROM. It lives in the per-user app
+// data folder, not beside the executable, so every later version of the
+// editor finds it without extracting again.
+std::filesystem::path userSoundBankPath() {
+  const char* base = std::getenv("APPDATA");
+  const std::filesystem::path root = base && *base ? std::filesystem::path(base) : exeDir();
+  return root / "Goof Troop Boop" / "soundbank.spc";
+}
+
 // Default sound bank (driver + samples) used to make sequence-only imports
-// (ASM/MIDI/ROM/.bin) immediately playable, and as the default song. The
-// Tauri shell sets GTB_SOUNDBANK to the bundled soundbank.spc; otherwise the
-// copy beside the engine executable is used.
+// (ASM/MIDI/ROM/.bin) immediately playable, and as the default song. Order:
+// GTB_SOUNDBANK (the shell sets it when bin\soundbank.spc exists), a copy
+// beside the engine, then the copy extracted from the user's ROM.
 std::string soundBankPath() {
   if (const char* e = std::getenv("GTB_SOUNDBANK")) {
-    if (*e) return e;
+    if (*e) {
+      return e;
+    }
   }
-  return (exeDir() / "soundbank.spc").string();
+  const auto local = exeDir() / "soundbank.spc";
+  std::error_code ec;
+  if (std::filesystem::exists(local, ec)) {
+    return local.string();
+  }
+  return userSoundBankPath().string();
+}
+
+bool soundBankAvailable() {
+  std::error_code ec;
+  return std::filesystem::exists(soundBankPath(), ec);
 }
 
 // Build a playable session from a raw sequence image (bytes[0] == ARAM addr
@@ -2070,6 +2091,180 @@ bool romNeedsOwnedValidation(const std::vector<uint8_t>& rom, uint32_t hdr) {
   return false;
 }
 
+// Build the default sound bank from a Goof Troop ROM, so the download needs no
+// game data. The game's boot uploads (driver at $02C0, SFX at $4000, samples
+// and instrument tables at $5000) plus the song in slot kBankSongSlot are
+// written into ARAM exactly as the loader would, then the driver is booted in
+// the emulator and the running state saved as an SPC. That matches what a
+// bank dumped from the game contains: renderSpcWav restarts the song with the
+// driver's $FB command either way.
+constexpr int kBankSongSlot = 30;  // the song the original bundled bank held
+constexpr int kBankBootSlots[] = {0, 1, 2};
+constexpr int kBankSettleSeconds = 4;
+
+// The default song: slot kBankSongSlot, or the first song a hack still has.
+bool readBankSong(const std::vector<uint8_t>& rom, uint32_t hdr, RomUpload::Stream& song) {
+  std::string ignored;
+  if (RomUpload::Read(rom, hdr, kBankSongSlot, song, ignored)) {
+    return true;
+  }
+  for (int slot = 16; slot < RomUpload::SLOT_COUNT; ++slot) {
+    if (RomUpload::Read(rom, hdr, slot, song, ignored)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool buildSoundBankFromRom(const std::vector<uint8_t>& rom, uint32_t hdr, std::vector<uint8_t>& spc,
+                           std::string& err) {
+  if (!validateRomLayout(rom, hdr, err)) {
+    return false;
+  }
+  std::vector<uint8_t> aram(kAramSize, 0);
+  uint16_t entry = 0;
+  for (int slot : kBankBootSlots) {
+    RomUpload::Stream stream;
+    if (!RomUpload::Read(rom, hdr, slot, stream, err)) {
+      err = "sound upload " + std::to_string(slot) + ": " + err;
+      return false;
+    }
+    if (slot == 0) {
+      entry = stream.entry;
+    }
+    for (const auto& block : stream.blocks) {
+      std::copy_n(rom.begin() + hdr + block.payloadPc, block.size, aram.begin() + block.address);
+    }
+  }
+  if (entry == 0) {
+    err = "ROM has no sound driver entry point";
+    return false;
+  }
+  RomUpload::Stream song;
+  if (!readBankSong(rom, hdr, song)) {
+    err = "ROM has no song to place in the sound bank";
+    return false;
+  }
+  for (const auto& block : song.blocks) {
+    std::copy_n(rom.begin() + hdr + block.payloadPc, block.size, aram.begin() + block.address);
+  }
+
+  // Power-on SPC state, entering the driver where the IPL loader would.
+  std::vector<uint8_t> boot(Snes_Spc::spc_file_size, 0);
+  std::memcpy(boot.data(), "SNES-SPC700 Sound File Data v0.30\x1A\x1A", 35);
+  boot[0x23] = 27;  // no ID666 tag
+  boot[0x24] = 30;
+  boot[0x25] = static_cast<uint8_t>(entry & 0xFF);
+  boot[0x26] = static_cast<uint8_t>(entry >> 8);
+  boot[0x2B] = 0xEF;  // SP as the IPL ROM leaves it
+  std::copy(aram.begin(), aram.end(), boot.begin() + kSpcAramFileOffset);
+  boot[kSpcAramFileOffset + 0xF0] = 0x0A;  // TEST: normal operation
+  boot[kSpcAramFileOffset + 0xF1] = 0x00;  // CONTROL: timers off, IPL ROM hidden
+  for (int r = 0xF2; r <= 0xFF; ++r) {
+    boot[kSpcAramFileOffset + r] = 0;
+  }
+  boot[0x10100 + 0x6C] = 0xE0;  // FLG reset state: soft reset, mute, echo writes off
+
+  Snes_Spc emu;
+  if (emu.init()) {
+    err = "spc init failed";
+    return false;
+  }
+  if (const char* e = emu.load_spc(boot.data(), static_cast<long>(boot.size()))) {
+    err = std::string("load_spc: ") + e;
+    return false;
+  }
+  // Half a second covers the driver's initialisation and settles it in its
+  // command loop. Then start the song ($FB, as the game does after uploading
+  // it) and let it run, so song-set state such as echo volume and feedback is
+  // in place: a bank dumped from the game was captured mid-song, and edits
+  // rendered with this bank should sound the same as with that one.
+  if (const char* e = emu.play(Snes_Spc::sample_rate, nullptr)) {
+    err = std::string("driver boot: ") + e;
+    return false;
+  }
+  emu.write_port(0, 1, 0x00);
+  emu.write_port(0, 3, 0x00);
+  emu.write_port(0, 0, 0xFB);
+  if (const char* e = emu.play(Snes_Spc::sample_rate * 2 * kBankSettleSeconds, nullptr)) {
+    err = std::string("song start: ") + e;
+    return false;
+  }
+
+  spc.assign(Snes_Spc::spc_file_size, 0);
+  std::copy_n(boot.begin(), 0x25, spc.begin());
+  const auto& regs = emu.smp_regs();
+  spc[0x25] = static_cast<uint8_t>(regs.pc & 0xFF);
+  spc[0x26] = static_cast<uint8_t>(regs.pc >> 8);
+  spc[0x27] = regs.a;
+  spc[0x28] = regs.x;
+  spc[0x29] = regs.y;
+  spc[0x2A] = regs.psw;
+  spc[0x2B] = regs.sp;
+  std::copy_n(emu.smp_ram(), kAramSize, spc.begin() + kSpcAramFileOffset);
+  // $F0-$FF: last written SMP registers, timer outputs as currently read.
+  const uint8_t* written = emu.smp_io_regs(0);
+  const uint8_t* readBack = emu.smp_io_regs(1);
+  for (int r = 0; r < 0x10; ++r) {
+    spc[kSpcAramFileOffset + 0xF0 + r] = r >= 0x0D ? readBack[r] : written[r];
+  }
+  for (int r = 0; r < 0x80; ++r) {
+    spc[0x10100 + r] = static_cast<uint8_t>(emu.dsp_reg(r));
+  }
+  std::copy_n(emu.smp_ram() + 0xFFC0, 0x40, spc.begin() + 0x10180);
+  return true;
+}
+
+// Extract the bank from `romPath` into the per-user folder (atomic replace).
+bool extractSoundBank(const std::string& romPath, std::string& outPath, std::string& err) {
+  std::ifstream in(romPath, std::ios::binary);
+  if (!in) {
+    err = "cannot open ROM";
+    return false;
+  }
+  std::vector<uint8_t> rom((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const uint32_t hdr = (rom.size() % 0x8000) == 512 ? 512 : 0;
+  std::vector<uint8_t> spc;
+  if (!buildSoundBankFromRom(rom, hdr, spc, err)) {
+    return false;
+  }
+  const auto target = userSoundBankPath();
+  std::error_code ec;
+  std::filesystem::create_directories(target.parent_path(), ec);
+  if (ec) {
+    err = "cannot create " + target.parent_path().string() + ": " + ec.message();
+    return false;
+  }
+  auto temp = target;
+  temp += ".tmp";
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(spc.data()), static_cast<std::streamsize>(spc.size()));
+    if (!out) {
+      err = "cannot write " + temp.string();
+      return false;
+    }
+  }
+  std::filesystem::rename(temp, target, ec);
+  if (ec) {
+    std::filesystem::remove(temp, ec);
+    err = "cannot save " + target.string();
+    return false;
+  }
+  outPath = target.string();
+  return true;
+}
+
+// Opening or listing a Goof Troop ROM supplies everything the bank needs, so
+// set it up silently the first time instead of asking the user for one.
+void ensureSoundBankFromRom(const std::string& romPath) {
+  if (soundBankAvailable()) {
+    return;
+  }
+  std::string ignoredPath, ignoredErr;
+  extractSoundBank(romPath, ignoredPath, ignoredErr);
+}
+
 bool romSoundBank(std::vector<uint8_t>& bank, std::string& err) {
   if (g_session && g_session->isSpc) {
     bank = g_session->originalBytes;
@@ -2085,6 +2280,7 @@ bool romSoundBank(std::vector<uint8_t>& bank, std::string& err) {
 }
 
 bool openRomSong(const std::string& path, int slot, std::string& err) {
+  ensureSoundBankFromRom(path);
   std::ifstream in(path, std::ios::binary);
   if (!in) { err = "cannot open ROM"; return false; }
   std::vector<uint8_t> rom((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -2838,7 +3034,19 @@ json handle(json req) {
         ok = true;
       }
     }
+  } else if (cmd == "soundBankStatus") {
+    resp["path"] = soundBankPath();
+    resp["available"] = soundBankAvailable();
+    resp["userPath"] = userSoundBankPath().string();
+    ok = true;
+  } else if (cmd == "extractSoundBank") {
+    std::string out;
+    if (extractSoundBank(req.value("rom", std::string()), out, err)) {
+      resp["path"] = out;
+      ok = true;
+    }
   } else if (cmd == "listRomSongs") {
+    ensureSoundBankFromRom(req.value("path", std::string()));
     std::ifstream in(req.value("path", std::string()), std::ios::binary);
     if (!in) { err = "cannot open ROM"; }
     else {

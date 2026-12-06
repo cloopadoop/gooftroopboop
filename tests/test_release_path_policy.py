@@ -48,7 +48,8 @@ class ReleasePathPolicy(unittest.TestCase):
     resources = config['bundle']['resources']
     self.assertNotIn('bin/soundbank.spc', resources)
     self.assertNotIn('bin/soundbank.spc', resources.values())
-    self.assertIn('Supply your own compatible soundbank.spc', text)
+    # The package explains that the sounds come from the user's own ROM.
+    self.assertIn('builds the instrument sounds from it', text)
 
   def test_sidecar_setup_never_stages_soundbanks(self):
     text = self.source('populate-sidecars.cmd')

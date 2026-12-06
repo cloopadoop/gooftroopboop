@@ -121,6 +121,11 @@ public:
 
 	uint8_t* smp_ram() { return m.ram.ram; }
 
+	// Goof Troop Boop: read-only views used to snapshot a booted driver as an
+	// SPC file (this build has no save_spc). [0] = written, [1] = read-back.
+	uint8_t const* smp_io_regs( int which ) const { return m.smp_regs [which]; }
+	int dsp_reg( int addr ) const { return dsp.read( addr ); }
+
 	void run_until( time_t t ) { run_until_( t ); }
 public:
 	BLARGG_DISABLE_NOTHROW

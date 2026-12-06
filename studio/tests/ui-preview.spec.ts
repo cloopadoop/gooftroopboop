@@ -107,3 +107,29 @@ test("toggles the tracker through both the button and keyboard shortcut", async 
 
   expect(errors).toEqual([]);
 });
+
+test("scrolling to the bottom brings the lowest piano key above the overview strip", async ({ page }) => {
+  const errors = await openPreview(page);
+  const canvas = page.locator("#roll");
+  const box = (await canvas.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  for (let i = 0; i < 40; i++) await page.mouse.wheel(0, 600);
+  // The C0 key (lowest row) carries a "C0" label; it must sit directly above
+  // the 14px overview strip, not underneath it.
+  const labelPixels = await canvas.evaluate((element: HTMLCanvasElement) => {
+    const dpr = window.devicePixelRatio || 1;
+    const context = element.getContext("2d")!;
+    const cssH = element.height / dpr;
+    const x0 = Math.round((66 - 24) * dpr), x1 = Math.round((66 - 2) * dpr);
+    const y0 = Math.round((cssH - 14 - 12) * dpr), y1 = Math.round((cssH - 14) * dpr);
+    const data = context.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+    let label = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      // label ink (#5a6376) on a white key (#e8ebf2)
+      if (data[i] > 60 && data[i] < 160 && data[i + 2] > data[i] + 8) label += 1;
+    }
+    return label;
+  });
+  expect(labelPixels).toBeGreaterThan(3);
+  expect(errors).toEqual([]);
+});
